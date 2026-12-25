@@ -2,7 +2,7 @@
 
 ![RFTools Builder on standalone Marrow](docs/cover.webp)
 
-An **unofficial Marrow port** of [McJtyMods/RFToolsBuilder](https://github.com/McJtyMods/RFToolsBuilder) (`26.3_neo`, `26.3-10.0.4`, commit `82f1eea36f546caf557a98153c8e539a19270393`, MIT), written from scratch in Blood `0.0.22` for standalone **Marrow** on unmodified vanilla **Minecraft `26.4.1`**.
+An **unofficial Marrow port** of [McJtyMods/RFToolsBuilder](https://github.com/McJtyMods/RFToolsBuilder) (`26.3_neo`, `26.3-10.0.4`, commit `82f1eea36f546caf557a98153c8e539a19270393`, MIT), written from scratch in Blood `0.0.23` for standalone **Marrow** on unmodified vanilla **Minecraft `26.4.1`**.
 
 This port is not made by, endorsed by, or affiliated with McJty or McJtyMods. Full credit for the original mod design, textures, sound, and translations goes to **McJty** and upstream contributors. See [LICENSE-UPSTREAM](LICENSE-UPSTREAM) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
