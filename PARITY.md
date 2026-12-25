@@ -4,7 +4,8 @@
 - **Pinned branch / version:** `26.3_neo` (`26.3-10.0.4`)
 - **Pinned commit SHA:** `82f1eea36f546caf557a98153c8e539a19270393`
 - **Companion upstream (standalone MIT items/textures):** `McJtyMods/RFToolsBase` `26.3_neo` (`575ae9383c8311caaa3240eecbdc8b26858bf522`, MIT)
-- **Target:** Standalone Marrow (`v0.3.10` / `snap-b5925135`, `SDK_SCHEMA_HASH = 0x1E714BF64720FB9E`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.9"`, `v0.3.10+`), Blood `0.0.23`, unmodified vanilla Minecraft `26.4.1`
+- **Verified snapshot:** `snap-b5925135` (`v0.3.10`, `SDK_SCHEMA_HASH = 0x1E714BF64720FB9E`)
 - **Resource namespace:** `rftoolsbuilder`
 - **Overall status:** `SHIPPED` (`v0.0.2`, **90/90** rows `done`, `0` `todo`, `0` `blocked`; follow-ups `MarrowMC/marrow#832`, `#833`, and `#839` all resolved via `#842`, `#878`, and `#848`)
 
