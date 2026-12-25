@@ -1026,8 +1026,9 @@ priv fn add_shielding_block(
     )
     let _ = pack.set_block_sound(MOD_ID, path, .Glass)
     let ex: content.BlockExtras = content.block_extras_default()
-    // Omit MBLX_PROPAGATES_SKYLIGHT so opaque=true (blockLight) dampens both sky and block light (15).
+    // MBLX_PROPAGATES_SKYLIGHT passes full skylight when opaque=false; MBLX_LIGHT_DAMPEN_WHEN_ACTIVE blocks both sky and block light (15) when opaque=true (#842).
     ex.flags = content.MBLX_ENTITY_INSIDE_EVENT
+        | content.MBLX_PROPAGATES_SKYLIGHT
         | content.MBLX_SKIP_SAME_NEIGHBOR
         | content.MBLX_EMPTY_OCCLUSION
         | content.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE

@@ -4,9 +4,9 @@
 - **Pinned branch / version:** `26.3_neo` (`26.3-10.0.4`)
 - **Pinned commit SHA:** `82f1eea36f546caf557a98153c8e539a19270393`
 - **Companion upstream (standalone MIT items/textures):** `McJtyMods/RFToolsBase` `26.3_neo` (`575ae9383c8311caaa3240eecbdc8b26858bf522`, MIT)
-- **Target:** Standalone Marrow (`v0.3.9` / `snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`v0.3.10` / `snap-b5925135`, `SDK_SCHEMA_HASH = 0x1E714BF64720FB9E`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
 - **Resource namespace:** `rftoolsbuilder`
-- **Overall status:** `SHIPPED` (`v0.0.1`, **90/90** rows `done`, `0` `todo`, `0` `blocked`)
+- **Overall status:** `SHIPPED` (`v0.0.2`, **90/90** rows `done`, `0` `todo`, `0` `blocked`; follow-ups `MarrowMC/marrow#832`, `#833`, and `#839` all resolved via `#842`, `#878`, and `#848`)
 
 ## 1. Blocks (27 / 27 registered)
 
@@ -24,7 +24,7 @@
 | `red_shield_template_block` | none, translucent, glass, 0.3 | Yes | `done` | `force_translucent` model, `MBLX_SKIP_SAME_NEIGHBOR`, `MBLX_FULL_SHADE_BRIGHTNESS` |
 | `green_shield_template_block` | none, translucent, glass, 0.3 | Yes | `done` | `force_translucent` model, `MBLX_SKIP_SAME_NEIGHBOR`, `MBLX_FULL_SHADE_BRIGHTNESS` |
 | `yellow_shield_template_block` | none, translucent, glass, 0.3 | Yes | `done` | `force_translucent` model, `MBLX_SKIP_SAME_NEIGHBOR`, `MBLX_FULL_SHADE_BRIGHTNESS` |
-| `shielding_solid` | `render,tex,tile,opaque` (80 states), -1.0 / 3.6M, immoveable | No | `done` | Unbreakable, wither/dragon immune, `MIMIC` (`Gpu.set_block_mimic` + `IMITATE_SHAPE\|IMITATE_COLLISION_SHAPE`), selective collision, 24-bit RGB tint, `MBLX_{SKIP_SAME_NEIGHBOR,EMPTY_OCCLUSION,LIGHT_DAMPEN_WHEN_ACTIVE,FULL_SHADE_BRIGHTNESS,FORCE_SOLID_ON}` |
+| `shielding_solid` | `render,tex,tile,opaque` (80 states), -1.0 / 3.6M, immoveable | No | `done` | Unbreakable, wither/dragon immune, `MIMIC` (`Gpu.set_block_mimic` + `IMITATE_SHAPE\|IMITATE_COLLISION_SHAPE`), selective collision, 24-bit RGB tint, `MBLX_{PROPAGATES_SKYLIGHT,SKIP_SAME_NEIGHBOR,EMPTY_OCCLUSION,LIGHT_DAMPEN_WHEN_ACTIVE,FULL_SHADE_BRIGHTNESS,FORCE_SOLID_ON}` (`#832`/`#842`) |
 | `shielding_translucent` | `render,tex,tile,opaque`, translucent, -1.0 / 3.6M | No | `done` | Animated `shield0..3`, `shieldstripes/shield0..3`, and `shieldtransparent`; batched 24-bit RGB tint, selective collision, `skipRendering`, `opaque=true` light dampening |
 | `shielding_cutout` | `render,tex,tile,opaque`, cutout, -1.0 / 3.6M | No | `done` | Used for `invisible` render mode (empty model + `IMITATE_EMPTY_OUTLINE` + selective collision) |
 | `scanner` | `facing` (4-way), solid, metal, 2.0, iron pick | Yes | `done` | `PortBus` item + energy |
@@ -93,7 +93,7 @@ All 16 upstream `Formulas.java` shapes are implemented in `shapes.blood` with `@
 | Shield compose/decompose (template BFS + Shape Card + disjoint) | `done` | Restores exact template blocks (drops if occupied); left-click + wrench + GUI |
 | Shield `MIMIC` camouflage | `done` | Chunk-baked via `Gpu.set_block_mimic` + `IMITATE_SHAPE\|IMITATE_COLLISION_SHAPE` |
 | Shield per-entity selective collision & `INVISIBLE`/mimic shape | `done` | Pure-Java `set_collision_policy` + batched `set_block_collision_policy` (auto-synced to remote clients, `COLL_MATCH_{ALL,HOSTILE,PASSIVE,PLAYER,PLAYER_NAME_HASH,NON_LIVING}`, `COLL_POLICY_INSET_CONTACT`, explicit `ALL -> pass` when empty, rebound on reload) + `IMITATE_EMPTY_OUTLINE` / `IMITATE_SHAPE` |
-| Shield 24-bit RGB `shieldColor`, `skipRendering`, `blockLight` | `done` | Chunked S2C sync (up to 32,768 T4 blocks) + batched `Gpu.set_block_tint_batch` (`0xRRGGBBFF`), `MBLX_SKIP_SAME_NEIGHBOR`, `MBLX_EMPTY_OCCLUSION`, `MBLX_LIGHT_DAMPEN_WHEN_ACTIVE` (`opaque=true` -> 15) |
+| Shield 24-bit RGB `shieldColor`, `skipRendering`, `blockLight` | `done` | Chunked S2C sync (up to 32,768 T4 blocks) + batched `Gpu.set_block_tint_batch` (`0xRRGGBBFF`), `MBLX_SKIP_SAME_NEIGHBOR`, `MBLX_EMPTY_OCCLUSION`, `MBLX_PROPAGATES_SKYLIGHT` + `MBLX_LIGHT_DAMPEN_WHEN_ACTIVE` (`opaque=false` -> full skylight, `opaque=true` -> 15, `#832`/`#842`); tints preserved across `Gpu.clear_block_mimics` (`#839`/`#848`) |
 | Shield contact damage (`Generic` & online `Player`) | `done` | Every 10 ticks via `BEV_ENTITY_INSIDE` + `apply_damage_ex`, tier `damageFactor` + infusion |
 | Shield offline `Player` damage + Looting III shards | `done` | `WorldWrite.apply_damage_ex` with `DMG_EX_AS_PLAYER` (synthetic player, XP orbs + player-kill drops) and `looting_level` (`lootingKillBonus`, default 3), consuming `shardsPerLootingKill` (default 2) only on confirmed hits |
 | Scanner incremental RLE scan + filter + output card | `done` | Bounded `surfaceAreaPerTick`, `ScanData` persisted in `RFTW` v1 |
@@ -103,8 +103,8 @@ All 16 upstream `Formulas.java` shapes are implemented in `shapes.blood` with `@
 | Projector `renderBlockModels` + GUI 3D textured preview | `done` | Retained `Gpu.block_scene_{upsert,draw,free}` (`SCENE_DRAW_ROTATE_CENTER`, `SCENE_DRAW_GRAYSCALE`, animated scanline ring) + `Ui.block_scene` depth-buffered drag-to-orbit/scroll-to-zoom preview in Shape Card, Scanner, Composer, and Projector GUIs |
 | Vehicle Builder (`<= 16x16x16`, name, rotate) | `done` | Writes `VehicleData` into `vehicle_card` with `block_state_transform` rotation |
 | Mover Controller 6-axis scan (128) + BFS + offset + dispatch | `done` | Multi-hop routing, occupied/broken-dest rollback |
-| Mover passenger carry + `\` unmount + `mover_loop` sound | `done` | Server-side `entity_set_pose` + `entity_set_velocity` + `SOUND_LOOP/UPDATE/STOP` |
-| Mover smooth client-side `partialTicks` rider & textured blocks | `done` | Retained `Gpu.block_scene_*` (up to 4,096 blocks/vehicle, `Gpu.world_block_draw` overflow beyond 32 movers) interpolated with `partial_tick`, plus platform-matched `entity_set_velocity` and `entity_set_pose` rider carry |
+| Mover passenger carry + `\` unmount + `mover_loop` sound | `done` | Server-authoritative `WorldWrite.entity_set_carrier` (`#833`/`#878`, cleared on unmount/leave/break/arrival/rollback/unload) + `SOUND_LOOP/UPDATE/STOP` |
+| Mover smooth client-side `partialTicks` rider & textured blocks | `done` | Retained `Gpu.block_scene_*` (up to 4,096 blocks/vehicle, `Gpu.world_block_draw` overflow beyond 32 movers) interpolated with `partial_tick`, plus smooth sub-tick `LocalPlayer` rider carry via `WorldWrite.entity_set_carrier` (`#833`/`#878`) |
 | `PortBus` (item + fluid + energy) | `done` | Dynamic `.PortIo` on all machines; cross-mod `storagedrawers` build + quarry verified live |
 | Config (all 4 upstream categories + `freeEnergy` 0 FE) | `done` | `.bcfg` + `OPEN_CONFIG` + `/rftoolsbuilder config` (op-gated in MP) |
 

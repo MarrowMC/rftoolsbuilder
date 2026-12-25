@@ -131,6 +131,7 @@ pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     close_player_session(mut sl[0u64].server, ev.player_id)
+    mover_unmount_player(mut sl[0u64].server, ev.player_id)
     let _ = sl[0u64].server.rate.remove(ev.player_id)
     let _ = sl[0u64].server.want_unmount.remove(ev.player_id)
     marrow.state_release<std.Box<LiveState>>(move lease)
@@ -486,6 +487,7 @@ priv fn remove_machine(
                 close_sessions_at(mut srv, dp)
                 set_machine_ports(dp, true, false, 0i64, false)
                 mover_stop_sound(dp, mut st)
+                mover_clear_carriers(dp.dim, mut st)
                 mover_clear_parked(mut cat, mut srv.world.mover_owner, dp, mut st)
             } else {
                 close_sessions_at(mut srv, dp)

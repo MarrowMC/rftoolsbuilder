@@ -334,6 +334,90 @@ priv fn hop_duration(a: Pos3, b: Pos3) -> u64 {
     if t < MIN_HOP_TICKS { MIN_HOP_TICKS } else { t }
 }
 
+/// Clears any active `WorldWrite.entity_set_carrier` trajectory on `entity_bits` in `dim`.
+pub fn mover_clear_entity_carrier(dim: i32, entity_bits: u64) needs { marrow.WorldWrite } {
+    if entity_bits == 0u64 { return }
+    let z: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let _ = marrow.WorldWrite.entity_set_carrier(ai.EntityId { bits: entity_bits }, dim, z, z, 0u64, 0u32, 0u32)
+}
+
+/// Clears active `WorldWrite.entity_set_carrier` trajectories for all riders grabbed by `mv` and empties `mv.grabbed`.
+pub fn mover_clear_carriers(dim: i32, mut mv: MoverState) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < mv.grabbed.len() {
+        mover_clear_entity_carrier(dim, mv.grabbed[i].entity_bits)
+        i += 1u64
+    }
+    mv.grabbed.clear()
+}
+
+/// Immediately releases `player_id` from any moving Mover's `grabbed` list and clears their active carrier.
+pub fn mover_unmount_player(mut srv: ServerState, player_id: u32) needs { marrow.WorldWrite } {
+    if player_id == 0u32 { return }
+    let kv: [DimPos] = srv.world.movers.keys_view()
+    let keys: Vec<DimPos> = Vec.with_capacity<DimPos>(kv.len())
+    let i: u64 = 0u64
+    while i < kv.len() { keys.push(kv[i]); i += 1u64 }
+    i = 0u64
+    while i < keys.len() {
+        let dp: DimPos = keys[i]
+        i += 1u64
+        let has_pl: bool = match srv.world.movers.get_view(dp) {
+            .Some(m) => {
+                let found: bool = false
+                let g: u64 = 0u64
+                while g < m.grabbed.len() {
+                    if m.grabbed[g].is_player && (m.grabbed[g].entity_bits & 0xFFFF_FFFFu64).to_u32() == player_id {
+                        found = true
+                        break
+                    }
+                    g += 1u64
+                }
+                found
+            },
+            .None => false,
+        }
+        if !has_pl { continue }
+        if srv.world.movers.remove(dp) is .Some(mv) {
+            let kept: Vec<GrabbedEntity> = Vec.with_capacity<GrabbedEntity>(mv.grabbed.len())
+            let g: u64 = 0u64
+            while g < mv.grabbed.len() {
+                let ge: GrabbedEntity = mv.grabbed[g]
+                g += 1u64
+                if ge.is_player && (ge.entity_bits & 0xFFFF_FFFFu64).to_u32() == player_id {
+                    mover_clear_entity_carrier(dp.dim, ge.entity_bits)
+                } else {
+                    kept.push(ge)
+                }
+            }
+            mv.grabbed = move kept
+            srv.world.movers.insert(dp, move mv)
+        }
+    }
+}
+
+priv fn snap_riders_to(dim: i32, anchor: Pos3, riders: [GrabbedEntity]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < riders.len() {
+        let ge: GrabbedEntity = riders[i]
+        i += 1u64
+        let eid: ai.EntityId = ai.EntityId { bits: ge.entity_bits }
+        if marrow.WorldRead.entity_get(eid) is .Some(ei) {
+            let _ = marrow.WorldWrite.entity_set_pose(
+                eid,
+                anchor.x.to_f64() + ge.rel_x,
+                anchor.y.to_f64() + ge.rel_y,
+                anchor.z.to_f64() + ge.rel_z,
+                ei.yaw,
+                ei.pitch,
+            )
+            let _ = marrow.WorldWrite.entity_set_velocity(eid, 0.0f32, 0.0f32, 0.0f32)
+        } else {
+            mover_clear_entity_carrier(dim, ge.entity_bits)
+        }
+    }
+}
+
 priv fn begin_mover_hop(
     mut cat: BlockCatalog,
     mut owner_map: Map<DimPos, DimPos>,
@@ -345,8 +429,18 @@ priv fn begin_mover_hop(
     tick: u64,
 ) needs { marrow.WorldRead, marrow.WorldWrite } {
     let vd: VehicleData = read_vehicle_saved(mv.slot_card)
-    // Grab entities standing inside or up to 2 blocks above the vehicle AABB.
-    mv.grabbed.clear()
+    let dur_u64: u64 = hop_duration(src_pos.xyz(), next_hop)
+    let dur_u32: u32 = if dur_u64 > marrow.CARRIER_MAX_DURATION_TICKS.to_u64() {
+        marrow.CARRIER_MAX_DURATION_TICKS
+    } else if dur_u64 == 0u64 {
+        1u32
+    } else {
+        dur_u64.to_u32()
+    }
+    // Grab entities standing inside or up to 2 blocks above the vehicle AABB and attach
+    // server-authoritative `WorldWrite.entity_set_carrier` trajectories (start_tick = 0 starts
+    // immediately at `Level.getGameTime()`, with smooth `partial_tick` LocalPlayer interpolation).
+    mover_clear_carriers(src_pos.dim, mut mv)
     if !vd.blocks.is_empty() {
         let mnx: i32 = 16i32; let mny: i32 = 16i32; let mnz: i32 = 16i32
         let mxx: i32 = 0i32; let mxy: i32 = 0i32; let mxz: i32 = 0i32
@@ -378,13 +472,24 @@ priv fn begin_mover_hop(
                     .Some(ed) => (ed.flags & marrow.ED_FLAG_IS_PLAYER) != 0u32,
                     .None => false,
                 }
-                mv.grabbed.push(GrabbedEntity {
-                    entity_bits: eid.bits,
-                    is_player: is_pl,
-                    rel_x: ei.pos.x - src_pos.x.to_f64(),
-                    rel_y: ei.pos.y - src_pos.y.to_f64(),
-                    rel_z: ei.pos.z - src_pos.z.to_f64(),
-                })
+                let rel_x: f64 = ei.pos.x - src_pos.x.to_f64()
+                let rel_y: f64 = ei.pos.y - src_pos.y.to_f64()
+                let rel_z: f64 = ei.pos.z - src_pos.z.to_f64()
+                let start_v: marrow.Vec3d = marrow.Vec3d { x: ei.pos.x, y: ei.pos.y, z: ei.pos.z }
+                let end_v: marrow.Vec3d = marrow.Vec3d {
+                    x: next_hop.x.to_f64() + rel_x,
+                    y: next_hop.y.to_f64() + rel_y,
+                    z: next_hop.z.to_f64() + rel_z,
+                }
+                if marrow.WorldWrite.entity_set_carrier(eid, src_pos.dim, start_v, end_v, 0u64, dur_u32, 0u32) {
+                    mv.grabbed.push(GrabbedEntity {
+                        entity_bits: eid.bits,
+                        is_player: is_pl,
+                        rel_x,
+                        rel_y,
+                        rel_z,
+                    })
+                }
             }
         }
     }
@@ -395,7 +500,7 @@ priv fn begin_mover_hop(
     mv.path = move rest
     mv.final_dest_name = dest_name.clone()
     mv.start_tick = tick
-    mv.duration_ticks = hop_duration(src_pos.xyz(), next_hop)
+    mv.duration_ticks = dur_u32.to_u64()
     mv.visual_rev += 1u32
 
     let vp: marrow.Vec3d = marrow.Vec3d { x: src_pos.x.to_f64() + 0.5f64, y: src_pos.y.to_f64() + 0.5f64, z: src_pos.z.to_f64() + 0.5f64 }
@@ -517,10 +622,8 @@ pub fn tick_movers(
         let cy: f64 = dp.y.to_f64() + (mv.dest.y - dp.y).to_f64() * t
         let cz: f64 = dp.z.to_f64() + (mv.dest.z - dp.z).to_f64() * t
 
-        // Move grabbed entities (honoring `want_unmount`) and match platform velocity for smooth client interpolation.
-        let vx: f32 = if elapsed < dur { ((mv.dest.x - dp.x).to_f64() / dur.to_f64()).to_f32() } else { 0.0f32 }
-        let vy: f32 = if elapsed < dur { ((mv.dest.y - dp.y).to_f64() / dur.to_f64()).to_f32() } else { 0.0f32 }
-        let vz: f32 = if elapsed < dur { ((mv.dest.z - dp.z).to_f64() / dur.to_f64()).to_f32() } else { 0.0f32 }
+        // Honor `want_unmount` and prune despawned riders; active riders are driven smoothly
+        // by the host's `WorldWrite.entity_set_carrier` (zero gravity bob, `partial_tick` sync).
         let kept: Vec<GrabbedEntity> = Vec.with_capacity<GrabbedEntity>(mv.grabbed.len())
         let g: u64 = 0u64
         while g < mv.grabbed.len() {
@@ -530,14 +633,15 @@ pub fn tick_movers(
                 let pid: u32 = (ge.entity_bits & 0xFFFF_FFFFu64).to_u32()
                 if srv.want_unmount.contains(pid) {
                     let _ = srv.want_unmount.remove(pid)
+                    mover_clear_entity_carrier(dp.dim, ge.entity_bits)
                     continue
                 }
             }
             let eid: ai.EntityId = ai.EntityId { bits: ge.entity_bits }
-            if marrow.WorldRead.entity_get(eid) is .Some(ei) {
-                let _ = marrow.WorldWrite.entity_set_pose(eid, cx + ge.rel_x, cy + ge.rel_y, cz + ge.rel_z, ei.yaw, ei.pitch)
-                let _ = marrow.WorldWrite.entity_set_velocity(eid, vx, vy, vz)
+            if marrow.WorldRead.entity_get(eid).is_some() {
                 kept.push(ge)
+            } else {
+                mover_clear_entity_carrier(dp.dim, ge.entity_bits)
             }
         }
         mv.grabbed = move kept
@@ -554,21 +658,27 @@ pub fn tick_movers(
             continue
         }
 
-        // Arrived at `mv.dest`!
+        // Arrived at `mv.dest`: clear hop carriers and snapshot remaining riders for exact landing / next hop.
         mover_stop_sound(dp, mut mv)
+        let riders: Vec<GrabbedEntity> = std.mem.replace<Vec<GrabbedEntity>>(mut mv.grabbed, Vec.new<GrabbedEntity>())
+        let ri: u64 = 0u64
+        while ri < riders.len() {
+            mover_clear_entity_carrier(dp.dim, riders[ri].entity_bits)
+            ri += 1u64
+        }
         let dst_dp: DimPos = dpos(dp.dim, mv.dest.x, mv.dest.y, mv.dest.z)
         let card: SavedStack = std.mem.replace<SavedStack>(mut mv.slot_card, SavedStack.empty())
         let rem_path: Vec<Pos3> = std.mem.replace<Vec<Pos3>>(mut mv.path, Vec.new<Pos3>())
         let fname: str = mv.final_dest_name.clone()
         mv.moving = false
         mv.final_dest_name = ""
-        mv.grabbed.clear()
         mv.visual_rev += 1u32
 
         if srv.world.movers.remove(dst_dp) is .Some(dmv) {
             if dmv.slot_card.is_empty() {
                 dmv.slot_card = move card
                 if !rem_path.is_empty() {
+                    snap_riders_to(dp.dim, dst_dp.xyz(), riders.view_of())
                     let nxt: Pos3 = rem_path[0u64]
                     let rest: Vec<Pos3> = Vec.with_capacity<Pos3>(rem_path.len() - 1u64)
                     let k: u64 = 1u64
@@ -576,18 +686,21 @@ pub fn tick_movers(
                     begin_mover_hop(mut cat, mut srv.world.mover_owner, dst_dp, mut dmv, nxt, move rest, fname, tick)
                 } else {
                     mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, dst_dp, mut dmv)
+                    snap_riders_to(dp.dim, dst_dp.xyz(), riders.view_of())
                 }
                 srv.world.movers.insert(dst_dp, move dmv)
             } else {
-                // Destination became occupied mid-flight: keep vehicle safely at source (zero void!).
+                // Destination became occupied mid-flight: keep vehicle and riders safely at source (zero void!).
                 mv.slot_card = move card
                 mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, dp, mut mv)
+                snap_riders_to(dp.dim, dp.xyz(), riders.view_of())
                 srv.world.movers.insert(dst_dp, move dmv)
             }
         } else {
-            // Destination was broken mid-flight: return card safely to source.
+            // Destination was broken mid-flight: return card and riders safely to source.
             mv.slot_card = move card
             mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, dp, mut mv)
+            snap_riders_to(dp.dim, dp.xyz(), riders.view_of())
         }
         srv.world.movers.insert(dp, move mv)
         srv.world.dirty = true
