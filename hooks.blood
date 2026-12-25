@@ -7,6 +7,7 @@ namespace rftoolsbuilder
 priv const EV_SNEAKING: u32 = 1u32 << 0u32
 priv const EV_OFFHAND: u32 = 1u32 << 1u32
 priv const EV_CREATIVE: u32 = 1u32 << 2u32
+priv const EV_COMMITTED: u32 = 1u32 << 3u32
 priv const KEY_ESCAPE: u32 = 256u32
 priv const KEY_E: u32 = 69u32
 
@@ -77,18 +78,33 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             }
         }
     }
+    let pd_key: u64 = pending_drops_save_key()
+    let pd_n: i64 = marrow.Save.load_blob(pd_key, mut probe)
+    if pd_n > 0i64 && pd_n.to_u64() <= MAX_PENDING_DROPS_BYTES {
+        let pd_buf: Vec<u8> = Vec.filled<u8>(pd_n.to_u64(), 0u8)
+        if marrow.Save.load_blob(pd_key, mut pd_buf.view_of_mut()) == pd_n {
+            if decode_pending_drops(pd_buf.view_of()) is .Some(pds) {
+                sl[0u64].server.pending_drops = move pds
+            }
+        }
+    }
     marrow.state_release<std.Box<LiveState>>(move lease)
 }
 
-/// World save hook: writes checksummed `RFTW` v1 blob.
+/// World save hook: writes checksummed `RFTW` v1 and `RFPD` v1 (pending drops) blobs.
 pub fn on_world_save() needs { marrow.Core, marrow.Save } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     let raw: Vec<u8> = encode_world_data(sl[0u64].server.world)
-    if raw.len() <= MAX_WORLD_SAVE_BYTES {
-        if marrow.Save.save_blob(world_save_key(), raw.view_of()) {
-            sl[0u64].server.world.dirty = false
-        }
+    let ok_w: bool = if raw.len() <= MAX_WORLD_SAVE_BYTES {
+        marrow.Save.save_blob(world_save_key(), raw.view_of())
+    } else { false }
+    let pd_raw: Vec<u8> = encode_pending_drops(sl[0u64].server.pending_drops.view_of())
+    let ok_p: bool = if pd_raw.len() <= MAX_PENDING_DROPS_BYTES {
+        marrow.Save.save_blob(pending_drops_save_key(), pd_raw.view_of())
+    } else { false }
+    if ok_w && ok_p {
+        sl[0u64].server.world.dirty = false
     }
     marrow.state_release<std.Box<LiveState>>(move lease)
 }
@@ -137,7 +153,7 @@ priv fn sync_all_ports(mut srv: ServerState, mut cat: BlockCatalog) needs { marr
         if srv.world.shields.remove(dp) is .Some(st) {
             let (_mb, mr, _rt, _df, _cf) = shield_tier_stats(cfg, st.tier)
             set_machine_ports(dp, true, true, mr, true)
-            shield_refresh_mimic(mut cat, mut st)
+            shield_rebind_host_state(cfg, mut cat, dp, mut st)
             srv.world.shields.insert(dp, move st)
         }
         i += 1u64
@@ -152,8 +168,18 @@ priv fn sync_all_ports(mut srv: ServerState, mut cat: BlockCatalog) needs { marr
     i = 0u64
     while i < prk.len() { set_machine_ports(prk[i], true, true, cfg.projector_max_rf.to_i64(), true); i += 1u64 }
     let mvk: [DimPos] = srv.world.movers.keys_view()
+    let mv_list: Vec<DimPos> = Vec.with_capacity<DimPos>(mvk.len())
     i = 0u64
-    while i < mvk.len() { set_machine_ports(mvk[i], true, false, 0i64, true); i += 1u64 }
+    while i < mvk.len() { mv_list.push(mvk[i]); i += 1u64 }
+    i = 0u64
+    while i < mv_list.len() {
+        let dp: DimPos = mv_list[i]
+        set_machine_ports(dp, true, false, 0i64, true)
+        if srv.world.movers.get_view(dp) is .Some(mv) {
+            mover_rebind_imitate(mut cat, dp, mv)
+        }
+        i += 1u64
+    }
     let mck: [DimPos] = srv.world.mover_ctrls.keys_view()
     i = 0u64
     while i < mck.len() { set_machine_ports(mck[i], false, true, cfg.mover_max_rf.to_i64(), true); i += 1u64 }
@@ -270,17 +296,42 @@ priv fn ensure_machine(mut srv: ServerState, mut cat: BlockCatalog, dp: DimPos, 
     srv.visuals_dirty = true
 }
 
-priv fn drop_machine_item(dp: DimPos, item_path: str, payload: [u8], has_energy: bool, energy: i64, max_energy: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
-    let mid: u32 = intern_mcp1_key(component.META_ID_EMPTY, COMP_MACHINE, payload, has_energy, energy, max_energy) ?? 0u32
+priv fn try_drop_machine_item(
+    dp: DimPos,
+    item_path: str,
+    payload: [u8],
+    has_energy: bool,
+    energy: i64,
+    max_energy: i64,
+) -> (bool, SavedStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let empty: [u8; 0] = []
+    let mcp1: Vec<u8> = mcp1_set_key(empty, COMP_MACHINE, payload, has_energy, energy, max_energy) ?? Vec.new<u8>()
+    let mid: u32 = if mcp1.is_empty() {
+        0u32
+    } else {
+        intern_mcp1_key(component.META_ID_EMPTY, COMP_MACHINE, payload, has_energy, energy, max_energy) ?? 0u32
+    }
+    let ih: u64 = rftb_hash(item_path)
     let sh: marrow.StackHandle = marrow.StackHandle {
-        key: resource.key_from_bits(rftb_hash(item_path)), amount: 1i64, aux_val: mid.to_u64(),
+        key: resource.key_from_bits(ih), amount: 1i64, aux_val: mid.to_u64(),
     }
     let p: marrow.Vec3d = marrow.Vec3d { x: dp.x.to_f64() + 0.5f64, y: dp.y.to_f64() + 0.5f64, z: dp.z.to_f64() + 0.5f64 }
-    let _ = marrow.WorldWrite.drop_item_ex(dp.dim, p, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, sh, 10i32)
+    if marrow.WorldWrite.drop_item_ex(dp.dim, p, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, sh, 10i32) {
+        return (true, SavedStack.empty())
+    }
+    (false, SavedStack { item_hash: ih, count: 1u32, meta_id: mid, mcp1: move mcp1 })
+}
+
+priv fn queue_pending_drop(mut pending: Vec<PendingDrop>, dp: DimPos, stack: SavedStack) {
+    if !stack.is_empty() && pending.len() < MAX_PENDING_DROPS {
+        pending.push(PendingDrop { pos: dp, stack: stack.clone_stack() })
+    }
 }
 
 /// Removes a machine at `dp`, cleaning up world side-effects and optionally dropping an `MCP1`-preserved BlockItem.
-/// Returns `true` if a custom item was dropped (caller calls `Core.suppress_vanilla_drops()`).
+/// When `can_cancel` is `true` and the primary self-drop is rejected by the host (e.g. full command ring),
+/// leaves the machine intact and returns `(false, false)` so the caller cancels the break cleanly.
+/// Returns `(removed, dropped_custom)` where `dropped_custom` means the caller should call `Core.suppress_vanilla_drops()`.
 priv fn remove_machine(
     mut srv: ServerState,
     mut cat: BlockCatalog,
@@ -288,141 +339,198 @@ priv fn remove_machine(
     mk: MachineKind,
     should_drop_item: bool,
     is_creative: bool,
-) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
-    close_sessions_at(mut srv, dp)
+    can_cancel: bool,
+) -> (bool, bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let want_self: bool = should_drop_item && !is_creative
     let dropped_custom: bool = false
     match mk {
         .Builder => {
-            set_machine_ports(dp, true, true, 0i64, false)
             if srv.world.builders.remove(dp) is .Some(st) {
+                if want_self {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                    w_builder(mut b, st, true)
+                    let (ok, ss) = try_drop_machine_item(dp, BLK_BUILDER, b.view_of(), true, st.energy, srv.cfg.builder_max_rf.to_i64())
+                    if !ok {
+                        if can_cancel { srv.world.builders.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_card)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_filter)
+                }
+                close_sessions_at(mut srv, dp)
+                set_machine_ports(dp, true, true, 0i64, false)
                 builder_release_chunk(dp, mut st)
                 builder_clear_support(mut cat, dp, mut st)
                 let i: u64 = 0u64
                 while i < st.overflow.len() {
                     let ov: SavedStack = st.overflow[i].clone_stack()
-                    drop_saved_stack(dp, mut ov)
+                    drop_or_queue(mut srv.pending_drops, dp, mut ov)
                     i += 1u64
                 }
                 st.overflow.clear()
-                if should_drop_item && !is_creative {
-                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
-                    w_builder(mut b, st, true)
-                    drop_machine_item(dp, BLK_BUILDER, b.view_of(), true, st.energy, srv.cfg.builder_max_rf.to_i64())
-                    dropped_custom = true
-                } else if !is_creative {
-                    drop_saved_stack(dp, mut st.slot_card)
-                    drop_saved_stack(dp, mut st.slot_filter)
-                }
+            } else {
+                close_sessions_at(mut srv, dp)
+                set_machine_ports(dp, true, true, 0i64, false)
             }
         },
         .ChamberCtrl => {
+            close_sessions_at(mut srv, dp)
             if srv.world.chamber_ctrls.remove(dp) is .Some(cc) {
                 if cc.channel >= 0i32 { let _ = srv.world.chambers.remove(cc.channel) }
             }
         },
         .Shield { tier } => {
-            set_machine_ports(dp, true, true, 0i64, false)
             if srv.world.shields.remove(dp) is .Some(st) {
-                shield_decompose(mut cat, mut srv.world.shield_owner, dp, mut st)
                 let (_mb, mr, _rt, _df, _cf) = shield_tier_stats(srv.cfg, tier)
-                if should_drop_item && !is_creative {
+                if want_self {
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
                     w_shield(mut b, st, true)
-                    drop_machine_item(dp, shield_tier_path(tier), b.view_of(), true, st.energy, mr)
+                    let (ok, ss) = try_drop_machine_item(dp, shield_tier_path(tier), b.view_of(), true, st.energy, mr)
+                    if !ok {
+                        if can_cancel { srv.world.shields.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
                     dropped_custom = true
                 } else if !is_creative {
-                    drop_saved_stack(dp, mut st.slot_camo)
-                    drop_saved_stack(dp, mut st.slot_shape)
-                    drop_saved_stack(dp, mut st.slot_shard)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_camo)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_shape)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_shard)
                 }
+                close_sessions_at(mut srv, dp)
+                set_machine_ports(dp, true, true, 0i64, false)
+                shield_decompose(mut cat, mut srv.world.shield_owner, dp, mut st)
+            } else {
+                close_sessions_at(mut srv, dp)
+                set_machine_ports(dp, true, true, 0i64, false)
             }
         },
         .Scanner => {
-            set_machine_ports(dp, true, true, 0i64, false)
             if srv.world.scanners.remove(dp) is .Some(st) {
-                if should_drop_item && !is_creative {
+                if want_self {
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
                     w_scanner(mut b, st)
-                    drop_machine_item(dp, BLK_SCANNER, b.view_of(), true, st.energy, srv.cfg.scanner_max_rf.to_i64())
+                    let (ok, ss) = try_drop_machine_item(dp, BLK_SCANNER, b.view_of(), true, st.energy, srv.cfg.scanner_max_rf.to_i64())
+                    if !ok {
+                        if can_cancel { srv.world.scanners.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
                     dropped_custom = true
                 } else if !is_creative {
-                    drop_saved_stack(dp, mut st.slot_in); drop_saved_stack(dp, mut st.slot_out)
-                    drop_saved_stack(dp, mut st.slot_filter); drop_saved_stack(dp, mut st.slot_modifier)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_in)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_out)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_filter)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_modifier)
                 }
             }
+            close_sessions_at(mut srv, dp)
+            set_machine_ports(dp, true, true, 0i64, false)
         },
         .Composer => {
-            set_machine_ports(dp, true, false, 0i64, false)
             if srv.world.composers.remove(dp) is .Some(st) {
-                if should_drop_item && !is_creative {
+                if want_self {
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
                     w_composer(mut b, st)
-                    drop_machine_item(dp, BLK_COMPOSER, b.view_of(), false, 0i64, 0i64)
+                    let (ok, ss) = try_drop_machine_item(dp, BLK_COMPOSER, b.view_of(), false, 0i64, 0i64)
+                    if !ok {
+                        if can_cancel { srv.world.composers.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
                     dropped_custom = true
                 } else if !is_creative {
-                    drop_saved_stack(dp, mut st.slot_out)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_out)
                     let i: u64 = 0u64
-                    while i < st.cards.len() { let cs_i: SavedStack = st.cards[i].clone_stack(); drop_saved_stack(dp, mut cs_i); i += 1u64 }
+                    while i < st.cards.len() {
+                        let cs_i: SavedStack = st.cards[i].clone_stack()
+                        drop_or_queue(mut srv.pending_drops, dp, mut cs_i)
+                        i += 1u64
+                    }
                 }
             }
+            close_sessions_at(mut srv, dp)
+            set_machine_ports(dp, true, false, 0i64, false)
         },
         .Projector => {
-            set_machine_ports(dp, true, true, 0i64, false)
             if srv.world.projectors.remove(dp) is .Some(st) {
-                if should_drop_item && !is_creative {
+                if want_self {
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
                     w_projector(mut b, st)
-                    drop_machine_item(dp, BLK_PROJECTOR, b.view_of(), true, st.energy, srv.cfg.projector_max_rf.to_i64())
+                    let (ok, ss) = try_drop_machine_item(dp, BLK_PROJECTOR, b.view_of(), true, st.energy, srv.cfg.projector_max_rf.to_i64())
+                    if !ok {
+                        if can_cancel { srv.world.projectors.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
                     dropped_custom = true
                 } else if !is_creative {
-                    drop_saved_stack(dp, mut st.slot_card)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_card)
                 }
             }
+            close_sessions_at(mut srv, dp)
+            set_machine_ports(dp, true, true, 0i64, false)
         },
         .Mover => {
-            set_machine_ports(dp, true, false, 0i64, false)
             if srv.world.movers.remove(dp) is .Some(st) {
-                mover_stop_sound(dp, mut st)
-                mover_clear_parked(mut cat, mut srv.world.mover_owner, dp, mut st)
-                if should_drop_item && !is_creative {
+                if want_self {
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
                     w_mover(mut b, st, true)
-                    drop_machine_item(dp, BLK_MOVER, b.view_of(), false, 0i64, 0i64)
+                    let (ok, ss) = try_drop_machine_item(dp, BLK_MOVER, b.view_of(), false, 0i64, 0i64)
+                    if !ok {
+                        if can_cancel { srv.world.movers.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
                     dropped_custom = true
                 } else if !is_creative {
-                    drop_saved_stack(dp, mut st.slot_card)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_card)
                 }
+                close_sessions_at(mut srv, dp)
+                set_machine_ports(dp, true, false, 0i64, false)
+                mover_stop_sound(dp, mut st)
+                mover_clear_parked(mut cat, mut srv.world.mover_owner, dp, mut st)
+            } else {
+                close_sessions_at(mut srv, dp)
+                set_machine_ports(dp, true, false, 0i64, false)
             }
         },
         .MoverCtrl => {
-            set_machine_ports(dp, false, true, 0i64, false)
             if srv.world.mover_ctrls.remove(dp) is .Some(st) {
-                if should_drop_item && !is_creative {
+                if want_self {
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
                     w_mover_ctrl(mut b, st, true)
-                    drop_machine_item(dp, BLK_MOVER_CONTROLLER, b.view_of(), true, st.energy, srv.cfg.mover_max_rf.to_i64())
+                    let (ok, ss) = try_drop_machine_item(dp, BLK_MOVER_CONTROLLER, b.view_of(), true, st.energy, srv.cfg.mover_max_rf.to_i64())
+                    if !ok {
+                        if can_cancel { srv.world.mover_ctrls.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
                     dropped_custom = true
                 }
             }
+            close_sessions_at(mut srv, dp)
+            set_machine_ports(dp, false, true, 0i64, false)
         },
         .VehicleBuilder => {
-            set_machine_ports(dp, true, false, 0i64, false)
             if srv.world.vehicle_builders.remove(dp) is .Some(st) {
-                if should_drop_item && !is_creative {
+                if want_self {
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
                     w_vehicle_builder(mut b, st)
-                    drop_machine_item(dp, BLK_VEHICLE_BUILDER, b.view_of(), false, 0i64, 0i64)
+                    let (ok, ss) = try_drop_machine_item(dp, BLK_VEHICLE_BUILDER, b.view_of(), false, 0i64, 0i64)
+                    if !ok {
+                        if can_cancel { srv.world.vehicle_builders.insert(dp, move st); return (false, false) }
+                        queue_pending_drop(mut srv.pending_drops, dp, ss)
+                    }
                     dropped_custom = true
                 } else if !is_creative {
-                    drop_saved_stack(dp, mut st.slot_space)
-                    drop_saved_stack(dp, mut st.slot_vehicle)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_space)
+                    drop_or_queue(mut srv.pending_drops, dp, mut st.slot_vehicle)
                 }
             }
+            close_sessions_at(mut srv, dp)
+            set_machine_ports(dp, true, false, 0i64, false)
         },
     }
     srv.world.dirty = true
     srv.visuals_dirty = true
-    dropped_custom
+    (true, dropped_custom)
 }
 
 priv fn hk_block_place(mut st: LiveState, dp: DimPos, mk: MachineKind, meta_id: u32, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -440,21 +548,27 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     marrow.state_release<std.Box<LiveState>>(move lease)
 }
 
-priv fn hk_block_break(mut st: LiveState, dp: DimPos, mk: MachineKind, can_h: bool, is_cr: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
-    remove_machine(mut st.server, mut st.catalog, dp, mk, can_h, is_cr)
+priv fn hk_block_break(mut st: LiveState, dp: DimPos, mk: MachineKind, can_h: bool, is_cr: bool, can_cancel: bool) -> (bool, bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    remove_machine(mut st.server, mut st.catalog, dp, mk, can_h, is_cr, can_cancel)
 }
 
 /// Block break hook: cleans up machine side-effects and drops `MCP1`-preserved BlockItem atomically.
+/// Cancels cancellable breaks when the host rejects the primary drop; queues deferred drops on committed removals.
 pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let .Some(mk) = machine_kind_of(ev.block_hash) else { return }
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     let is_cr: bool = (ev.flags & EV_CREATIVE) != 0u32 || player_is_creative(ev.player_id)
-    let can_h: bool = marrow.event_can_harvest(ev)
-    let dropped: bool = hk_block_break(mut sl[0u64], dpos(ev.dim, ev.x, ev.y, ev.z), mk, can_h, is_cr)
-    if dropped { marrow.Core.suppress_vanilla_drops() }
-    marrow.Save.mark_dirty()
+    let committed: bool = (ev.flags & EV_COMMITTED) != 0u32
+    let can_h: bool = marrow.event_can_harvest(ev) && ev.player_id != 0u32
+    let (removed, dropped) = hk_block_break(mut sl[0u64], dpos(ev.dim, ev.x, ev.y, ev.z), mk, can_h, is_cr, !committed)
+    if !removed {
+        marrow.Core.cancel_event()
+    } else {
+        if dropped { marrow.Core.suppress_vanilla_drops() }
+        marrow.Save.mark_dirty()
+    }
     marrow.state_release<std.Box<LiveState>>(move lease)
 }
 
@@ -506,6 +620,7 @@ pub fn on_block_event() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     } else if bev.kind == marrow.BEV_RANDOM_TICK && bev.block_hash == rftb_hash(BLK_INVISIBLE_MOVER) {
         // Remove orphaned invisible_mover blocks whose owning Mover is gone.
         if !sl[0u64].server.world.mover_owner.contains(dp) {
+            let _ = marrow.WorldWrite.set_block_imitate(dp.dim, dp.x, dp.y, dp.z, 0u32, 0.0f32, 0u32)
             marrow.WorldWrite.set_block(dp.dim, dp.x, dp.y, dp.z, 0u32)
         }
     }
@@ -800,14 +915,21 @@ priv fn hk_item_action(
             if sneak {
                 // Atomic wrench dismantle (preserves full MCP1 energy/inventory/settings, zero dupe!).
                 ensure_machine(mut ls.server, mut ls.catalog, dp, mk, 0u32, ev.player_id)
-                let dropped: bool = remove_machine(mut ls.server, mut ls.catalog, dp, mk, true, false)
-                if !dropped && mk == .ChamberCtrl {
+                let ok_rm: bool = if mk == .ChamberCtrl {
                     let ds: SavedStack = SavedStack { item_hash: rftb_hash(BLK_SPACE_CHAMBER_CONTROLLER), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
-                    drop_saved_stack(dp, mut ds)
+                    if drop_saved_stack(dp, mut ds) {
+                        let _ = remove_machine(mut ls.server, mut ls.catalog, dp, mk, false, false, false)
+                        true
+                    } else { false }
+                } else {
+                    let (rm, _dr) = remove_machine(mut ls.server, mut ls.catalog, dp, mk, true, false, true)
+                    rm
                 }
-                let _ = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, 0u32,
-                    marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
-                marrow.Save.mark_dirty()
+                if ok_rm {
+                    let _ = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, 0u32,
+                        marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+                    marrow.Save.mark_dirty()
+                }
             } else if mk == .ChamberCtrl {
                 ensure_machine(mut ls.server, mut ls.catalog, dp, mk, 0u32, ev.player_id)
                 let (ok, msg) = create_space_chamber(mut ls.server.world, mut ls.catalog, ls.server.cfg, dp)
@@ -912,7 +1034,7 @@ priv fn hk_server_tick(mut ls: LiveState) needs { marrow.Core, marrow.WorldRead,
         sync_all_ports(mut ls.server, mut ls.catalog)
     }
 
-    let any_dirty: bool = false
+    let any_dirty: bool = flush_pending_drops(mut ls.server.pending_drops)
     let cfg: RftbConfig = ls.server.cfg.clone_cfg()
 
     // 1. Builders
@@ -1166,7 +1288,14 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
             ms.push(st.slot_camo.clone_stack()); ms.push(st.slot_shape.clone_stack()); ms.push(st.slot_shard.clone_stack())
             let (q, c, v, vw) = port_io_slots(req, SCREEN_SHIELD, mut ms)
             is_q = q; chg = c; val = v; views = move vw
-            if c { st.slot_camo = ms[0u64].clone_stack(); st.slot_shape = ms[1u64].clone_stack(); st.slot_shard = ms[2u64].clone_stack() }
+            if c {
+                let prev_camo: u64 = st.slot_camo.item_hash
+                st.slot_camo = ms[0u64].clone_stack(); st.slot_shape = ms[1u64].clone_stack(); st.slot_shard = ms[2u64].clone_stack()
+                if st.slot_camo.item_hash != prev_camo && st.composed && st.active {
+                    hk_shield_reapply(mut sl[0u64], dp, mut st)
+                    sl[0u64].server.visuals_dirty = true
+                }
+            }
             sl[0u64].server.world.shields.insert(dp, move st)
         } else if sl[0u64].server.world.scanners.remove(dp) is .Some(st) {
             let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(4u64)
@@ -1408,16 +1537,24 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.W
 pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
-    render_world_3d(mut sl[0u64].client)
+    hk_world_render(mut sl[0u64])
     marrow.state_release<std.Box<LiveState>>(move lease)
 }
 
 /// Client 2D HUD / screen render hook.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     hk_hud(mut sl[0u64])
     marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_shield_reapply(mut ls: LiveState, dp: DimPos, mut st: ShieldState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    shield_apply_world(ls.server.cfg, mut ls.catalog, mut ls.server.world.shield_owner, dp, mut st)
+}
+
+priv fn hk_world_render(mut ls: LiveState) needs { marrow.Gpu, marrow.WorldRead } {
+    render_world_3d(mut ls.client, mut ls.catalog)
 }
 
 priv fn hk_mover_dispatch(mut ls: LiveState, cdp: DimPos, dst: Pos3, tick: u64) -> (bool, str) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -1437,6 +1574,6 @@ priv fn hk_c2s(mut ls: LiveState, pid: u32, src: [u8], tick: u64) needs { marrow
     handle_c2s_packet(mut ls.server, mut ls.catalog, pid, src, tick)
 }
 
-priv fn hk_hud(mut ls: LiveState) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+priv fn hk_hud(mut ls: LiveState) needs { marrow.Ui, marrow.Gpu, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
     render_hud_gui(mut ls.client, mut ls.catalog)
 }

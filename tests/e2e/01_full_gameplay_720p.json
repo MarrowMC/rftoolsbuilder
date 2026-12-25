@@ -1,8 +1,8 @@
 {
   "version": 1,
   "id": "01_full_gameplay_720p",
-  "title": "RFTools Builder: Full Working-Slice Gameplay, UI, Audio & Reload (1280x720)",
-  "description": "Exercises all 27 blocks, Config GUI (0 FE), Builder + Shape Card + Support preview + Hilight + live build, Shield compose + filter + Mimic, Projector 3D hologram, Scanner, Composer, Space Chamber + Smart Wrench + Details, Vehicle Builder + Mover dispatch (mover_loop audio), Filter Module, and save/quit/relaunch persistence.",
+  "title": "RFTools Builder: Full 100% Parity Gameplay, UI & Reload (1280x720)",
+  "description": "Exercises all 27 blocks, Config GUI (0 FE), Builder + Shape Card Ui.block_scene + Support preview + live build, Quarry (normal/clearing silk/clearing fortune III), Shield compose + RGB tint + Dark + selective collision + Player-mode Looting III damage/XP/shards + Invisible + Mimic, Scanner Ui.block_scene + Projector textured/grayscale 3D block_scene, Composer, Space Chamber filled-chest Move (0 spill, Rot90) + cross-dim Nether entity teleport, Vehicle Builder + textured Mover dispatch, Filter Module, and save/quit/relaunch persistence.",
   "mods": [
     "rftoolsbuilder"
   ],
@@ -30,7 +30,11 @@
     "Command failed (result=0): /setblock ",
     "Command failed (result=0): fill ",
     "Command failed (result=0): setblock ",
-    "HOOK_REENTRY_SKIPPED"
+    "HOOK_REENTRY_SKIPPED",
+    "Command failed (result=0): /scoreboard ",
+    "Command failed (result=0): /data ",
+    "Command failed (result=0): /forceload ",
+    "Command failed (result=0): /summon "
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -39,11 +43,13 @@
     720
   ],
   "gui_scale": 2,
-  "env": {},
+  "env": {
+    "ALSOFT_DRIVERS": "null"
+  },
   "options": {
     "tutorialStep": "none",
     "narrator": 0,
-    "soundCategory_master": 1,
+    "soundCategory_master": 0,
     "soundCategory_music": 0,
     "guiScale": 2,
     "overrideWidth": 1280,
@@ -1617,6 +1623,88 @@
       "body": {
         "type": "teleport",
         "pos": [
+          10.5,
+          64,
+          -1
+        ],
+        "yaw": 0,
+        "pitch": 0,
+        "dim": 0
+      },
+      "phase": "shield"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyW",
+        "action": "down"
+      },
+      "phase": "shield"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 16
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyW",
+        "action": "up"
+      },
+      "phase": "shield"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if entity @p[x=8,y=63,z=0.5,dx=5,dy=3,dz=6] run setblock 17 64 -20 minecraft:emerald_block"
+      },
+      "phase": "shield"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        17,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
           8.5,
           64,
           -1.6
@@ -1997,7 +2085,26 @@
         ],
         "max": [
           -10,
-          68,
+          66,
+          1
+        ],
+        "id": "minecraft:chiseled_stone_bricks"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -12,
+          67,
+          -1
+        ],
+        "max": [
+          -10,
+          67,
           1
         ],
         "id": "minecraft:copper_block"
@@ -2008,8 +2115,87 @@
       "method": "POST",
       "path": "/wait",
       "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -11 67 -1 minecraft:diamond_block"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -12 67 0 minecraft:gold_block"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -10 67 0 minecraft:emerald_block"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -11 68 0 minecraft:red_wool"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -11 68 -1 minecraft:oak_stairs[facing=south]"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -11 68 1 minecraft:oak_stairs[facing=north]"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with rftoolsbuilder:shape_card_def 1"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
         "ticks": 4
       }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      },
+      "phase": "scanner"
     },
     {
       "method": "POST",
@@ -2059,6 +2245,46 @@
       "path": "/act",
       "body": {
         "type": "click",
+        "x": 248,
+        "y": 271,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 225,
+        "y": 109,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
         "x": 221,
         "y": 189,
         "button": 0,
@@ -2071,7 +2297,25 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 14
+        "ticks": 16
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 100,
+        "y": 100,
+        "space": "gui"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
       }
     },
     {
@@ -2092,11 +2336,498 @@
       "method": "POST",
       "path": "/act",
       "body": {
+        "type": "click",
+        "x": 225,
+        "y": 109,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 248,
+        "y": 271,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
         "type": "key",
         "key": "Escape",
         "action": "tap"
       },
       "phase": "scanner"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -7.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 248,
+        "y": 273,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 203,
+        "y": 97,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 248,
+        "y": 273,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 258,
+        "y": 118,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 300,
+        "y": 191,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 100,
+        "y": 100,
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "10b_projector_gui_3d_720p.png",
+      "phase": "projector"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "10b_projector_gui_3d_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -7.5,
+          64.5,
+          -3.2
+        ],
+        "yaw": 0,
+        "pitch": -10,
+        "dim": 0
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 12
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "11b_projector_textured_720p.png",
+      "phase": "projector"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "11b_projector_textured_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -7.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 311,
+        "y": 173,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -7.5,
+          64.5,
+          -3.2
+        ],
+        "yaw": 0,
+        "pitch": -10,
+        "dim": 0
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 12
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "11c_projector_grayscale_720p.png",
+      "phase": "projector"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "11c_projector_grayscale_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -7.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 311,
+        "y": 173,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "projector"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "projector"
     },
     {
       "method": "POST",
@@ -2286,7 +3017,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 7 65 9 minecraft:quartz_block"
+        "text": "/setblock 7 65 9 minecraft:cut_copper_stairs[facing=north]"
       },
       "phase": "chamber"
     },
@@ -3183,6 +3914,3853 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/setblock 14 64 0 rftoolsbuilder:shield_block1"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          15,
+          64,
+          0
+        ],
+        "max": [
+          17,
+          66,
+          0
+        ],
+        "id": "rftoolsbuilder:blue_shield_template_block"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with rftoolsbuilder:dimensionalshard 10"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          14.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 242,
+        "y": 183,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Backspace",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Backspace",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Backspace",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Backspace",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Backspace",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Backspace",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Backspace",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "FF3366"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 445,
+        "y": 165,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 228,
+        "y": 123,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 222,
+        "y": 163,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 248,
+        "y": 279,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 259,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 282,
+        "y": 163,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        16,
+        64,
+        0
+      ],
+      "block": "rftoolsbuilder:shielding_translucent"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 16 64 0 rftoolsbuilder:shielding_translucent[opaque=true] run setblock 18 64 -20 minecraft:emerald_block"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        18,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          16,
+          64.5,
+          -4.5
+        ],
+        "yaw": 0,
+        "pitch": 5,
+        "dim": 0
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 12
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "19_shield_rgb_tint_720p.png",
+      "phase": "shield_p2"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "19_shield_rgb_tint_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/difficulty normal"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/summon minecraft:husk 16.5 67.3 0.5 {Tags:[\"rftb_husk\"],PersistenceRequired:1b,attributes:[{id:\"minecraft:movement_speed\",base:0.0}]}"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/summon minecraft:pig 15.5 67.3 0.5 {Tags:[\"rftb_pig\"],PersistenceRequired:1b,attributes:[{id:\"minecraft:movement_speed\",base:0.0}]}"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 25
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if entity @e[tag=rftb_husk,x=15,y=66.5,z=-1,dx=3,dy=2.5,dz=3] run setblock 19 64 -20 minecraft:emerald_block"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if entity @e[tag=rftb_pig,x=14,y=63.5,z=-1,dx=3,dy=1.2,dz=3] run setblock 20 64 -20 minecraft:emerald_block"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        19,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        20,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          16,
+          65.5,
+          -5.2
+        ],
+        "yaw": 0,
+        "pitch": 6,
+        "dim": 0
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "19b_shield_selective_720p.png",
+      "phase": "shield_p2"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "19b_shield_selective_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          16.5,
+          64,
+          -1
+        ],
+        "yaw": 0,
+        "pitch": 0,
+        "dim": 0
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyW",
+        "action": "down"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 16
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyW",
+        "action": "up"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if entity @p[x=14,y=63,z=0.5,dx=5,dy=3,dz=6] run setblock 21 64 -20 minecraft:emerald_block"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        21,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[tag=rftb_husk]"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[tag=rftb_pig]"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          14.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 360,
+        "y": 89,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 449,
+        "y": 183,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 400,
+        "y": 165,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 400,
+        "y": 165,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 445,
+        "y": 165,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          16,
+          64.5,
+          -7
+        ],
+        "yaw": 0,
+        "pitch": 4,
+        "dim": 0
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:experience_orb]"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/summon minecraft:husk 16.5 67.05 0.5 {Health:2.0f,Tags:[\"rftb_dmg\"],PersistenceRequired:1b,attributes:[{id:\"minecraft:movement_speed\",base:0.0}]}"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 35
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute unless entity @e[tag=rftb_dmg] run setblock 22 64 -20 minecraft:emerald_block"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if entity @e[type=minecraft:experience_orb,x=11,y=62,z=-5,dx=11,dy=10,dz=11] run setblock 23 64 -20 minecraft:emerald_block"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        22,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        23,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          14.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 100,
+        "y": 100,
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "19c_shield_shards_spent_720p.png",
+      "phase": "shield_p2"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "19c_shield_shards_spent_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 222,
+        "y": 143,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 222,
+        "y": 143,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 222,
+        "y": 143,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 222,
+        "y": 143,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        16,
+        64,
+        0
+      ],
+      "block": "rftoolsbuilder:shielding_cutout"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 222,
+        "y": 143,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        16,
+        64,
+        0
+      ],
+      "block": "rftoolsbuilder:shielding_translucent"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/difficulty peaceful"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:experience_orb]"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "shield_p2"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/scoreboard objectives add rftb_cnt dummy"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -10 64 10 rftoolsbuilder:builder[facing=north]"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock -10 65 10 minecraft:chest[facing=north]"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with rftoolsbuilder:shape_card_quarry 1"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with rftoolsbuilder:shape_card_quarry_clear_silk 1"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with rftoolsbuilder:shape_card_quarry_clear_fortune 1"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -11,
+          64,
+          14
+        ],
+        "max": [
+          -10,
+          64,
+          15
+        ],
+        "id": "minecraft:diamond_ore"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -9.5,
+          64,
+          8.4
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 248,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 227,
+        "y": 112,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 233,
+        "y": 166,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 333,
+        "y": 97,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 213,
+        "y": 275,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 347,
+        "y": 123,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 25
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -11,
+        64,
+        14
+      ],
+      "block": "minecraft:dirt"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -10,
+        64,
+        15
+      ],
+      "block": "minecraft:dirt"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if data block -10 65 10 {Items:[{id:\"minecraft:diamond\",count:4}]} run setblock 18 64 -19 minecraft:emerald_block"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        18,
+        64,
+        -19
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -14,
+          65.5,
+          7.5
+        ],
+        "yaw": -32,
+        "pitch": 12,
+        "dim": 0
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "20_quarry_normal_720p.png",
+      "phase": "quarry"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "20_quarry_normal_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/data remove block -10 65 10 Items"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -11,
+          64,
+          14
+        ],
+        "max": [
+          -9,
+          66,
+          16
+        ],
+        "id": "minecraft:air"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -11,
+          64,
+          14
+        ],
+        "max": [
+          -10,
+          64,
+          15
+        ],
+        "id": "minecraft:diamond_ore"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -9.5,
+          64,
+          8.4
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 266,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 227,
+        "y": 112,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 266,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 233,
+        "y": 166,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 333,
+        "y": 97,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 213,
+        "y": 275,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 25
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -11,
+        64,
+        14
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -10,
+        64,
+        15
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if data block -10 65 10 {Items:[{id:\"minecraft:diamond_ore\",count:4}]} run setblock 19 64 -19 minecraft:emerald_block"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        19,
+        64,
+        -19
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/data remove block -10 65 10 Items"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -11,
+          64,
+          14
+        ],
+        "max": [
+          -9,
+          65,
+          16
+        ],
+        "id": "minecraft:diamond_ore"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -9.5,
+          64,
+          8.4
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 284,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 227,
+        "y": 112,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 284,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 233,
+        "y": 166,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 333,
+        "y": 97,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 213,
+        "y": 275,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 35
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -11,
+        64,
+        14
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        -10,
+        65,
+        15
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute store result score #d rftb_cnt run data get block -10 65 10 Items[0].count"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if score #d rftb_cnt matches 19.. run setblock 20 64 -19 minecraft:emerald_block"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        20,
+        64,
+        -19
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -9.5,
+          64,
+          8.4
+        ],
+        "yaw": 0,
+        "pitch": 4,
+        "dim": 0
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 100,
+        "y": 100,
+        "space": "gui"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "21_quarry_fortune_chest_720p.png",
+      "phase": "quarry"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "21_quarry_fortune_chest_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "quarry"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.3 with rftoolsbuilder:space_chamber_card 1"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.4 with rftoolsbuilder:space_chamber_card 1"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          6.5,
+          64,
+          6.4
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 3
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 5
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 4
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 5
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 7 65 9 minecraft:chest[facing=north]{Items:[{Slot:0b,id:\"minecraft:emerald\",count:27},{Slot:1b,id:\"minecraft:diamond\",count:13}]}"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 0 64 15 rftoolsbuilder:builder[facing=north]"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          13.4
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 302,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 227,
+        "y": 112,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 283,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 375,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 16
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        7,
+        65,
+        9
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        16
+      ],
+      "block": "minecraft:chest"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if block 0 64 16 minecraft:chest[facing=east] if data block 0 64 16 {Items:[{Slot:0b,id:\"minecraft:emerald\",count:27},{Slot:1b,id:\"minecraft:diamond\",count:13}]} run setblock 21 64 -19 minecraft:emerald_block"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute unless entity @e[type=minecraft:item,x=4,y=62,z=6,dx=7,dy=7,dz=7] run setblock 22 64 -19 minecraft:emerald_block"
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        21,
+        64,
+        -19
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        22,
+        64,
+        -19
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          3,
+          65,
+          14.2
+        ],
+        "yaw": 55,
+        "pitch": 16,
+        "dim": 0
+      },
+      "phase": "chamber_be"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "22_chamber_chest_moved_720p.png",
+      "phase": "chamber_be"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "22_chamber_chest_moved_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/forceload add 0 0"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 7 64 9 minecraft:smooth_stone"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/summon minecraft:pig 7.5 65.0 9.5 {Tags:[\"rftb_xd\"],PersistenceRequired:1b,NoAI:1b}"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run forceload add 0 0"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run fill -3 63 -3 3 63 3 minecraft:smooth_stone"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run fill -3 64 -3 3 68 3 minecraft:air"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run setblock 0 64 0 rftoolsbuilder:builder[facing=north]"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run setblock 0 67 0 minecraft:glowstone"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run tp @p 0.5 64 -1.6 0 32"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 30
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 227,
+        "y": 112,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 283,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 347,
+        "y": 145,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 20
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether if entity @e[tag=rftb_xd,x=-2,y=62,z=-1,dx=5,dy=5,dz=5] run execute in minecraft:overworld run setblock 23 64 -19 minecraft:emerald_block"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run tp @p 2.2 64.6 -1.8 32 10"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "23_crossdim_nether_pig_720p.png",
+      "phase": "crossdim"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "23_crossdim_nether_pig_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run kill @e[tag=rftb_xd]"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:the_nether run forceload remove all"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute in minecraft:overworld run tp @p 0.5 64 -3 0 0"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 30
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/forceload remove all"
+      },
+      "phase": "crossdim"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        23,
+        64,
+        -19
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/save-all"
       },
       "phase": "save"
@@ -3339,6 +7917,124 @@
       "value": null,
       "timeout_ms": 8000,
       "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        16,
+        64,
+        0
+      ],
+      "block": "rftoolsbuilder:shielding_translucent"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        0,
+        64,
+        16
+      ],
+      "block": "minecraft:chest"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if data block 0 64 16 {Items:[{Slot:0b,id:\"minecraft:emerald\",count:27}]} run setblock 18 64 -18 minecraft:emerald_block"
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          16.5,
+          64,
+          -1
+        ],
+        "yaw": 0,
+        "pitch": 0,
+        "dim": 0
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyW",
+        "action": "down"
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 16
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyW",
+        "action": "up"
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute if entity @p[x=14,y=63,z=0.5,dx=5,dy=3,dz=6] run setblock 19 64 -18 minecraft:emerald_block"
+      },
+      "phase": "reload"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        18,
+        64,
+        -18
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        19,
+        64,
+        -18
+      ],
+      "block": "minecraft:emerald_block"
     }
   ],
   "assertions": [

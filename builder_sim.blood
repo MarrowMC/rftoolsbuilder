@@ -3,9 +3,10 @@ namespace rftoolsbuilder
 // Server-side simulation for:
 // - Space Chamber Controller (8-corner validation) & Chamber Details summary
 // - Support Block (preview placement/clearing + 26-connected RMB flood-fill removal)
-// - Builder (Build, Void, Quarry/Silk/Fortune [loot gated on GAP-BG2-04], Pump,
-//   Liquid, Space Chamber Copy/Move/Swap/Back [BE NBT gated on GAP-BG2-01,
-//   cross-dim non-player entity gated on GAP-RFTB-04], and Collect items + XP).
+// - Builder (Build, Void, Quarry/Silk/Fortune + clearing via `roll_block_loot`,
+//   Pump/Liquid via `fluid_pickup_block`/`fluid_place_block`/`fluid_to_block`,
+//   Space Chamber Copy/Move/Swap/Back with `BlockEntity` NBT transfer and
+//   cross-dim `entity_teleport`, and Collect items + XP).
 
 /// Maximum `support_block`s placed by one Builder preview (prevents runaway lag on 512^3 cards).
 priv const MAX_SUPPORT_PREVIEW: u64 = 4096u64
@@ -620,107 +621,170 @@ priv fn step_shaped_block(
             return .Done
         }
 
-        // Exact Block.getDrops (normal / Fortune III / Silk Touch I with SuperHarvestingTool)
-        // requires Pillar L GAP-BG2-04 (`WorldWrite.roll_block_loot`). Fail closed without faking loot.
-        return wait_or_skip(mut b, "Blocked: needs roll_block_loot (GAP-BG2-04)")
+        if !b.overflow.is_empty() {
+            return wait_or_skip(mut b, "Output inventory full!")
+        }
+        if !has_item_inv_above_below(pos) {
+            return wait_or_skip(mut b, "No storage above or below!")
+        }
+
+        let is_silk: bool = card_is_silk(ct)
+        let is_fortune: bool = card_is_fortune(ct)
+        let tool_meta: u32 = if is_fortune {
+            let fm: u32 = cat_fortune_meta_id(mut cat)
+            if fm == marrow.META_ID_INVALID {
+                return wait_or_skip(mut b, "Fortune III tool unavailable!")
+            }
+            fm
+        } else {
+            component.META_ID_EMPTY
+        }
+        let rl_flags: u32 = marrow.ROLL_LOOT_INCLUDE_BE
+            | (if is_silk { marrow.ROLL_LOOT_FORCE_SILK_TOUCH } else { 0u32 })
+        let owner_pid: u32 = if b.owner_name.is_empty() {
+            b.owner_id
+        } else {
+            find_online_player_by_name(b.owner_name)
+        }
+        let drops: [marrow.LootStack; 32] = [marrow.loot_stack_empty(); 32]
+        let dn: u32 = marrow.WorldWrite.roll_block_loot(
+            pos.dim, p.x, p.y, p.z, src_sid, owner_pid,
+            rftb_hash(ITM_SUPER_HARVESTING_TOOL), tool_meta, rl_flags, mut drops,
+        )
+        let dlim: u64 = if dn.to_u64() > 32u64 { 32u64 } else { dn.to_u64() }
+        let di: u64 = 0u64
+        while di < dlim {
+            let ds: marrow.LootStack = drops[di]
+            di += 1u64
+            if ds.item_hash == 0u64 || ds.count == 0u32 || ds.meta_id == marrow.META_ID_INVALID {
+                continue
+            }
+            let rem: u32 = insert_above_below(pos, ds.item_hash, ds.meta_id, ds.count, false)
+            if rem > 0u32 {
+                let sh: marrow.StackHandle = marrow.StackHandle {
+                    key: resource.key_from_bits(ds.item_hash),
+                    amount: rem.to_i64(),
+                    aux_val: ds.meta_id.to_u64(),
+                }
+                b.overflow.push(saved_from_live(sh))
+            }
+        }
+        play_block_sound(b.silent, pos.dim, p, src_sid, true)
+        let _ = marrow.WorldWrite.set_block_flags(pos.dim, p.x, p.y, p.z, rep_sid,
+            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+        b.energy -= rf
+        if !b.overflow.is_empty() {
+            return wait_or_skip(mut b, "Output inventory full!")
+        }
+        b.last_error = ""
+        return .Done
     }
 
-    // --- 4. Pump / Clearing Pump ---
+    // --- 4. Pump / Clearing Pump (via `BucketPickup` / `fluid_pickup_block`) ---
     if ct == .Pump || ct == .PumpClear {
         if in_builder_3x3(pos, p) { return .Skip }
-        let .Some(bm) = marrow.WorldRead.block_meta(src_sid) else { return .Skip }
-        if (bm.flags & marrow.BLOCK_META_FLUID_SOURCE) == 0u8 || bm.fluid_hash == 0u64 { return .Skip }
+        let .Some(pr) = marrow.WorldWrite.fluid_pickup_block(pos.dim, p.x, p.y, p.z, true) else { return .Skip }
+        if pr.fluid_hash == 0u64 || pr.amount_mb == 0u32 { return .Skip }
         let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * inf_mult).to_i64())
         if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
-        if !insert_fluid_above_below(pos, bm.fluid_hash, 1000i64) {
+        if !insert_fluid_above_below(pos, pr.fluid_hash, pr.amount_mb.to_i64()) {
             return wait_or_skip(mut b, "No tank or tank full above/below")
         }
-        // Preserve waterlogged host block when possible.
-        let sname: str = cat_state_name(mut cat, src_sid)
-        let next_sid: u32 = if sname.contains("waterlogged=true") {
-            let dry: str = sname.replace("waterlogged=true", "waterlogged=false")
-            cat_state_id(mut cat, dry) ?? 0u32
-        } else if ct == .PumpClear {
-            0u32
-        } else {
-            cat_state_id(mut cat, cfg.quarry_replace) ?? 0u32
+        let picked: Option<marrow.FluidPickupResult> = marrow.WorldWrite.fluid_pickup_block(pos.dim, p.x, p.y, p.z, false)
+        if picked.is_none() {
+            let _ = extract_exact_fluid_above_below(pos, pr.fluid_hash, pr.amount_mb.to_i64())
+            return .Skip
         }
-        marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, next_sid)
+        if ct == .Pump {
+            // Only replace drained open-fluid air with quarryReplace; preserve dried waterlogged blocks.
+            let after: u32 = marrow.WorldRead.get_block(pos.dim, p.x, p.y, p.z)
+            if is_air_state(after) {
+                let rep_sid: u32 = cat_state_id(mut cat, cfg.quarry_replace) ?? 0u32
+                if rep_sid != 0u32 {
+                    marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, rep_sid)
+                }
+            }
+        }
         b.energy -= rf
         b.last_error = ""
         return .Done
     }
 
-    // --- 5. Place Liquid (CARD_PUMP_LIQUID) ---
+    // --- 5. Place Liquid (CARD_PUMP_LIQUID, vanilla + modded fluids, waterlogging & WATER_EVAPORATES) ---
     if ct == .Liquid {
+        if (src_facts.flags & marrow.BLOCK_FLUID_SOURCE) != 0u32 { return .Skip }
+        let is_sup: bool = is_support_state(mut cat, src_sid)
         let is_empty_or_rep: bool = is_air_state(src_sid)
-            || ((src_facts.flags & marrow.BLOCK_REPLACEABLE) != 0u32 && (src_facts.flags & marrow.BLOCK_FLUID_SOURCE) == 0u32)
-            || is_support_state(mut cat, src_sid)
-        if !is_empty_or_rep { return .Skip }
+            || is_sup
+            || (src_facts.flags & marrow.BLOCK_REPLACEABLE) != 0u32
         let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * inf_mult).to_i64())
         if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
-        let .Some(fh) = extract_fluid_above_below(pos, 1000i64) else {
+        let .Some(fh) = peek_fluid_above_below(pos, 1000i64) else {
+            if !is_empty_or_rep { return .Skip }
             return wait_or_skip(mut b, "No liquid tank above/below")
         }
-        let h_water: u64 = id_hash("minecraft:water")
-        let h_lava: u64 = id_hash("minecraft:lava")
-        if fh == h_water {
-            if pos.dim == -1i32 {
-                // Nether water vaporization (custom-dim WATER_EVAPORATES awaits GAP-BG2-04).
-                if !b.silent {
-                    let vp: marrow.Vec3d = marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64() + 0.5f64, z: p.z.to_f64() + 0.5f64 }
-                    marrow.WorldWrite.play_sound(id_hash(SND_FIZZ_FULL), 0u64, pos.dim, vp, 0.5f32, 2.0f32, 0u16)
-                }
-            } else if cat_state_id(mut cat, "minecraft:water[level=0]") is .Some(ws) {
-                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ws)
-            } else if cat_state_id(mut cat, "minecraft:water") is .Some(ws2) {
-                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ws2)
-            }
-            b.energy -= rf
-            b.last_error = ""
-            return .Done
+        let fsid: u32 = marrow.WorldRead.fluid_to_block(fh) ?? 0u32
+        if fsid == 0u32 {
+            if !is_empty_or_rep { return .Skip }
+            return wait_or_skip(mut b, "Fluid has no placeable block!")
         }
-        if fh == h_lava {
-            if cat_state_id(mut cat, "minecraft:lava[level=0]") is .Some(ls) {
-                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ls)
-            } else if cat_state_id(mut cat, "minecraft:lava") is .Some(ls2) {
-                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ls2)
-            }
-            b.energy -= rf
-            b.last_error = ""
-            return .Done
+        let pflags: u32 = if is_sup { marrow.FLUID_PLACE_FORCE_REPLACE } else { 0u32 }
+        let sim_rc: u8 = marrow.WorldWrite.fluid_place_block(pos.dim, p.x, p.y, p.z, fh, pflags | marrow.FLUID_PLACE_SIMULATE)
+        if sim_rc == marrow.FLUID_PLACE_FAILED {
+            if !is_empty_or_rep { return .Skip }
+            return wait_or_skip(mut b, "Cannot place liquid here!")
         }
-        // Refund unsupported modded fluid cleanly (zero void!) pending GAP-RFTB-05 `fluid_to_block`.
-        let _ = insert_fluid_above_below(pos, fh, 1000i64)
-        return wait_or_skip(mut b, "Modded fluid needs fluid_to_block (GAP-RFTB-05)")
+        if !extract_exact_fluid_above_below(pos, fh, 1000i64) {
+            return wait_or_skip(mut b, "No liquid tank above/below")
+        }
+        let rc: u8 = marrow.WorldWrite.fluid_place_block(pos.dim, p.x, p.y, p.z, fh, pflags)
+        if rc == marrow.FLUID_PLACE_FAILED {
+            let _ = insert_fluid_above_below(pos, fh, 1000i64)
+            return wait_or_skip(mut b, "Cannot place liquid here!")
+        }
+        if rc == marrow.FLUID_PLACE_PLACED || rc == marrow.FLUID_PLACE_WATERLOGGED {
+            play_block_sound(b.silent, pos.dim, p, fsid, false)
+        }
+        b.energy -= rf
+        b.last_error = ""
+        return .Done
     }
 
     .Skip
 }
 
-priv fn move_entities_at(
+priv fn query_entities_at(dim: i32, p: Pos3) -> Vec<ai.EntityId> needs { marrow.WorldRead } {
+    let ebuf: [ai.EntityId; 32] = [ai.EntityId.null(); 32]
+    let en: u32 = marrow.WorldRead.entity_query_box(
+        dim,
+        marrow.Vec3d { x: p.x.to_f64() - 0.1f64, y: p.y.to_f64() - 0.1f64, z: p.z.to_f64() - 0.1f64 },
+        marrow.Vec3d { x: p.x.to_f64() + 1.1f64, y: p.y.to_f64() + 1.1f64, z: p.z.to_f64() + 1.1f64 },
+        mut ebuf,
+    )
+    let lim: u64 = if en.to_u64() > 32u64 { 32u64 } else { en.to_u64() }
+    let out: Vec<ai.EntityId> = Vec.with_capacity<ai.EntityId>(lim)
+    let i: u64 = 0u64
+    while i < lim { out.push(ebuf[i]); i += 1u64 }
+    out
+}
+
+priv fn move_entity_list(
     cfg: RftbConfig,
     mut b: BuilderState,
+    eids: [ai.EntityId],
     src_dim: i32,
     sp: Pos3,
     dst_dim: i32,
     dp: Pos3,
 ) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if eids.is_empty() { return }
     let inf_mult: f64 = (4.0f64 - infuse_factor(b.infuse)) / 4.0f64
     let dim_mult: f64 = if src_dim != dst_dim { cfg.dimension_cost_factor } else { 1.0f64 }
     let rf_ent: i64 = effective_rf(cfg, (cfg.builder_rf_per_entity.to_f64() * dim_mult * inf_mult).to_i64())
     let rf_pl: i64 = effective_rf(cfg, (cfg.builder_rf_per_player.to_f64() * dim_mult * inf_mult).to_i64())
-    let ebuf: [ai.EntityId; 32] = [ai.EntityId.null(); 32]
-    let en: u32 = marrow.WorldRead.entity_query_box(
-        src_dim,
-        marrow.Vec3d { x: sp.x.to_f64() - 0.1f64, y: sp.y.to_f64() - 0.1f64, z: sp.z.to_f64() - 0.1f64 },
-        marrow.Vec3d { x: sp.x.to_f64() + 1.1f64, y: sp.y.to_f64() + 1.1f64, z: sp.z.to_f64() + 1.1f64 },
-        mut ebuf,
-    )
-    let lim: u64 = if en.to_u64() > 32u64 { 32u64 } else { en.to_u64() }
     let i: u64 = 0u64
-    while i < lim {
-        let eid: ai.EntityId = ebuf[i]
+    while i < eids.len() {
+        let eid: ai.EntityId = eids[i]
         i += 1u64
         let .Some(ei) = marrow.WorldRead.entity_get(eid) else { continue }
         let is_pl: bool = match marrow.WorldRead.entity_details(eid) {
@@ -742,18 +806,139 @@ priv fn move_entities_at(
                 b.energy -= need
             }
         } else {
-            // Cross-dim non-player entity teleport awaits GAP-RFTB-04 (`WorldWrite.entity_teleport`).
-            b.last_error = "Cross-dim entity needs GAP-RFTB-04"
+            let moved: ai.EntityId = marrow.WorldWrite.entity_teleport(
+                eid, dst_dim, marrow.Vec3d { x: nx, y: ny, z: nz }, ei.yaw, ei.pitch, 0u32,
+            )
+            if moved.bits != 0u64 {
+                b.energy -= need
+            }
         }
     }
 }
 
-priv fn rotate_state_id(mut cat: BlockCatalog, sid: u32, rot: RotateMode) -> u32 needs { marrow.WorldRead } {
-    if sid == 0u32 || rot == .Rot0 { return sid }
-    let nm: str = cat_state_name(mut cat, sid)
-    if nm.is_empty() { return sid }
-    let rnm: str = rotate_state_name_basic(nm, rot)
-    cat_state_id(mut cat, rnm) ?? sid
+priv fn move_entities_at(
+    cfg: RftbConfig,
+    mut b: BuilderState,
+    src_dim: i32,
+    sp: Pos3,
+    dst_dim: i32,
+    dp: Pos3,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let eids: Vec<ai.EntityId> = query_entities_at(src_dim, sp)
+    move_entity_list(cfg, mut b, eids.view_of(), src_dim, sp, dst_dim, dp)
+}
+
+/// Returns `true` when `base_name` (`"ns:path"`) appears in a comma-separated `id[=cost]` config list.
+pub fn csv_contains_block(list: str, base_name: str) -> bool {
+    if list.is_empty() || base_name.is_empty() { return false }
+    let n: u64 = list.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || list.byte(i) == 44u8 { // ','
+            let tok: str = list[start..i].trim()
+            if !tok.is_empty() {
+                let eq: u64 = 0u64
+                while eq < tok.len() && tok.byte(eq) != 61u8 { eq += 1u64 } // '='
+                let id_part: str = tok[0u64..eq].trim()
+                let norm: str = if id_part.contains(":") { id_part.clone() } else { "minecraft:${id_part}" }
+                if norm == base_name { return true }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Checks `cfg.te_mode` and `cfg.te_list` for a `BlockEntity` block `base_name`.
+pub fn is_te_allowed(cfg: RftbConfig, base_name: str) -> bool {
+    match cfg.te_mode {
+        .Forbidden => false,
+        .Allowed => true,
+        .Whitelist => csv_contains_block(cfg.te_list, base_name),
+        .Blacklist => !csv_contains_block(cfg.te_list, base_name),
+    }
+}
+
+priv fn apply_shape_update(dim: i32, p: Pos3, placed_sid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if placed_sid == 0u32 { return }
+    let usid: u32 = marrow.WorldRead.block_update_shape(dim, p.x, p.y, p.z, placed_sid)
+    if usid != 0u32 && usid != placed_sid {
+        let _ = marrow.WorldWrite.set_block_flags(
+            dim, p.x, p.y, p.z, usid,
+            marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_KNOWN_SHAPE,
+        )
+    }
+}
+
+priv fn relocate_single_block(
+    cfg: RftbConfig,
+    mut cat: BlockCatalog,
+    mut b: BuilderState,
+    src_dim: i32,
+    sp: Pos3,
+    s_sid: u32,
+    s_facts: marrow.BlockFacts,
+    dst_dim: i32,
+    dp: Pos3,
+    rot: RotateMode,
+    rf: i64,
+) -> StepRes needs { marrow.WorldRead, marrow.WorldWrite } {
+    let s_is_be: bool = (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32
+    if s_is_be && !is_te_allowed(cfg, state_base_name(cat_state_name(mut cat, s_sid))) {
+        return .Skip
+    }
+    if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+    let psid: u32 = rotate_state_id_live(mut cat, s_sid, rot)
+    let chk: u32 = marrow.WorldRead.block_can_survive(dst_dim, dp.x, dp.y, dp.z, psid)
+    if (chk & (marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_LOADED))
+        != (marrow.BLOCK_CHECK_IN_BOUNDS | marrow.BLOCK_CHECK_LOADED) {
+        return wait_or_skip(mut b, "Destination chunk unloaded!")
+    }
+    if !marrow.block_check_can_survive(chk) {
+        return wait_or_skip(mut b, "Block cannot survive at target!")
+    }
+    let nbt: Vec<u8> = if s_is_be {
+        let .Some(raw) = read_be_nbt(src_dim, sp) else {
+            return wait_or_skip(mut b, "Block entity cannot be moved!")
+        }
+        raw
+    } else {
+        Vec.new<u8>()
+    }
+    let clr_fl: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS
+        | marrow.SET_BLOCK_UPDATE_CLIENTS
+        | marrow.SET_BLOCK_SUPPRESS_DROPS
+        | marrow.SET_BLOCK_SKIP_BE_SIDEEFFECTS
+    let plc_fl: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS
+        | marrow.SET_BLOCK_UPDATE_CLIENTS
+        | marrow.SET_BLOCK_SUPPRESS_DROPS
+    if !marrow.WorldWrite.set_block_flags(src_dim, sp.x, sp.y, sp.z, 0u32, clr_fl) {
+        return wait_or_skip(mut b, "Failed to clear source block!")
+    }
+    if !marrow.WorldWrite.set_block_flags(dst_dim, dp.x, dp.y, dp.z, psid, plc_fl) {
+        let _ = marrow.WorldWrite.set_block_flags(src_dim, sp.x, sp.y, sp.z, s_sid, plc_fl)
+        if s_is_be {
+            let _ = marrow.WorldWrite.set_block_entity_nbt(src_dim, sp.x, sp.y, sp.z, marrow.BE_NBT_INCLUDE_COMPONENTS, nbt.view_of())
+        }
+        return wait_or_skip(mut b, "Failed to place target block!")
+    }
+    if s_is_be {
+        if !marrow.WorldWrite.set_block_entity_nbt(dst_dim, dp.x, dp.y, dp.z, marrow.BE_NBT_INCLUDE_COMPONENTS, nbt.view_of()) {
+            let _ = marrow.WorldWrite.set_block_flags(dst_dim, dp.x, dp.y, dp.z, 0u32, clr_fl)
+            let _ = marrow.WorldWrite.set_block_flags(src_dim, sp.x, sp.y, sp.z, s_sid, plc_fl)
+            let _ = marrow.WorldWrite.set_block_entity_nbt(src_dim, sp.x, sp.y, sp.z, marrow.BE_NBT_INCLUDE_COMPONENTS, nbt.view_of())
+            return wait_or_skip(mut b, "Failed to restore block entity!")
+        }
+    } else {
+        apply_shape_update(dst_dim, dp, psid)
+    }
+    b.energy -= rf
+    b.last_error = ""
+    play_block_sound(b.silent, src_dim, sp, s_sid, true)
+    play_block_sound(b.silent, dst_dim, dp, psid, false)
+    .Done
 }
 
 @budget(max_heap_allocs: 0)
@@ -807,19 +992,28 @@ priv fn step_chamber_block(
     if b.mode == .Copy {
         if s_air { return .Skip }
         if !d_air && (d_facts.flags & marrow.BLOCK_REPLACEABLE) == 0u32 { return .Skip }
-        if (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32 {
-            return wait_or_skip(mut b, "BE copy needs GAP-BG2-01")
+        let s_is_be: bool = (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32
+        // Copy places a fresh empty block entity from the Builder's chest (never cloning stored
+        // container NBT, matching upstream's default-false `blackWhiteListedNBTBlocks` anti-dupe rule).
+        if s_is_be && !is_te_allowed(cfg, state_base_name(cat_state_name(mut cat, s_sid))) {
+            return .Skip
         }
         if !is_block_removable(mut cat, s_sid, s_facts) { return .Skip }
         if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        let psid: u32 = rotate_state_id_live(mut cat, s_sid, b.rotate)
+        let chk: u32 = marrow.WorldRead.block_can_survive(pos.dim, dst_p.x, dst_p.y, dst_p.z, psid)
+        if !marrow.block_check_can_survive(chk) {
+            return wait_or_skip(mut b, "Block cannot survive at target!")
+        }
         let ih: u64 = marrow.WorldRead.block_to_item(s_sid)
         if ih == 0u64 { return .Skip }
         let empty_f: FilterData = FilterData.default()
         if take_placeable_above_below(mut cat, pos, ih, false, empty_f).is_none() {
             return wait_or_skip(mut b, "Missing block in chest above/below")
         }
-        let psid: u32 = rotate_state_id(mut cat, s_sid, b.rotate)
-        marrow.WorldWrite.set_block(pos.dim, dst_p.x, dst_p.y, dst_p.z, psid)
+        let plc_fl: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS
+        let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, psid, plc_fl)
+        if !s_is_be { apply_shape_update(pos.dim, dst_p, psid) }
         b.energy -= rf
         b.last_error = ""
         play_block_sound(b.silent, pos.dim, dst_p, psid, false)
@@ -832,20 +1026,8 @@ priv fn step_chamber_block(
         if !d_air && (d_facts.flags & marrow.BLOCK_REPLACEABLE) == 0u32 {
             return wait_or_skip(mut b, "Destination obstructed!")
         }
-        if (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32 {
-            if cfg.te_mode == .Forbidden { return .Skip }
-            return wait_or_skip(mut b, "BE move needs GAP-BG2-01")
-        }
         if !is_block_removable(mut cat, s_sid, s_facts) { return .Skip }
-        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
-        let psid: u32 = rotate_state_id(mut cat, s_sid, b.rotate)
-        let _ = marrow.WorldWrite.set_block_flags(ch.dim, src_p.x, src_p.y, src_p.z, 0u32,
-            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
-        marrow.WorldWrite.set_block(pos.dim, dst_p.x, dst_p.y, dst_p.z, psid)
-        b.energy -= rf
-        b.last_error = ""
-        play_block_sound(b.silent, pos.dim, dst_p, psid, false)
-        return .Done
+        return relocate_single_block(cfg, mut cat, mut b, ch.dim, src_p, s_sid, s_facts, pos.dim, dst_p, b.rotate, rf)
     }
 
     if b.mode == .Back {
@@ -854,43 +1036,67 @@ priv fn step_chamber_block(
         if !s_air && (s_facts.flags & marrow.BLOCK_REPLACEABLE) == 0u32 {
             return wait_or_skip(mut b, "Chamber obstructed!")
         }
-        if (d_facts.flags & marrow.BLOCK_ENTITY) != 0u32 {
-            if cfg.te_mode == .Forbidden { return .Skip }
-            return wait_or_skip(mut b, "BE move needs GAP-BG2-01")
-        }
         if !is_block_removable(mut cat, d_sid, d_facts) { return .Skip }
-        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
-        let psid: u32 = rotate_state_id(mut cat, d_sid, inverse_rot(b.rotate))
-        let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, 0u32,
-            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
-        marrow.WorldWrite.set_block(ch.dim, src_p.x, src_p.y, src_p.z, psid)
-        b.energy -= rf
-        b.last_error = ""
-        play_block_sound(b.silent, ch.dim, src_p, psid, false)
-        return .Done
+        return relocate_single_block(cfg, mut cat, mut b, pos.dim, dst_p, d_sid, d_facts, ch.dim, src_p, inverse_rot(b.rotate), rf)
     }
 
     if b.mode == .Swap {
         if b.entity_mode {
-            move_entities_at(cfg, mut b, ch.dim, src_p, pos.dim, dst_p)
-            move_entities_at(cfg, mut b, pos.dim, dst_p, ch.dim, src_p)
+            // Snapshot both sides before teleporting so moved entities are not bounced back.
+            let s_ents: Vec<ai.EntityId> = query_entities_at(ch.dim, src_p)
+            let d_ents: Vec<ai.EntityId> = query_entities_at(pos.dim, dst_p)
+            move_entity_list(cfg, mut b, s_ents.view_of(), ch.dim, src_p, pos.dim, dst_p)
+            move_entity_list(cfg, mut b, d_ents.view_of(), pos.dim, dst_p, ch.dim, src_p)
         }
         if s_air && d_air { return .Skip }
-        if (!s_air && (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32)
-            || (!d_air && (d_facts.flags & marrow.BLOCK_ENTITY) != 0u32) {
-            if cfg.te_mode == .Forbidden { return .Skip }
-            return wait_or_skip(mut b, "BE swap needs GAP-BG2-01")
-        }
+        let s_is_be: bool = !s_air && (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32
+        let d_is_be: bool = !d_air && (d_facts.flags & marrow.BLOCK_ENTITY) != 0u32
+        if s_is_be && !is_te_allowed(cfg, state_base_name(cat_state_name(mut cat, s_sid))) { return .Skip }
+        if d_is_be && !is_te_allowed(cfg, state_base_name(cat_state_name(mut cat, d_sid))) { return .Skip }
         if (!s_air && !is_block_removable(mut cat, s_sid, s_facts))
             || (!d_air && !is_block_removable(mut cat, d_sid, d_facts)) {
             return .Skip
         }
         if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
-        let new_d: u32 = if s_air { 0u32 } else { rotate_state_id(mut cat, s_sid, b.rotate) }
-        let new_s: u32 = if d_air { 0u32 } else { rotate_state_id(mut cat, d_sid, inverse_rot(b.rotate)) }
-        let fl: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS
-        let _ = marrow.WorldWrite.set_block_flags(ch.dim, src_p.x, src_p.y, src_p.z, new_s, fl)
-        let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, new_d, fl)
+        let new_d: u32 = if s_air { 0u32 } else { rotate_state_id_live(mut cat, s_sid, b.rotate) }
+        let new_s: u32 = if d_air { 0u32 } else { rotate_state_id_live(mut cat, d_sid, inverse_rot(b.rotate)) }
+        let s_nbt: Vec<u8> = if s_is_be {
+            let .Some(raw) = read_be_nbt(ch.dim, src_p) else {
+                return wait_or_skip(mut b, "Block entity cannot be swapped!")
+            }
+            raw
+        } else { Vec.new<u8>() }
+        let d_nbt: Vec<u8> = if d_is_be {
+            let .Some(raw) = read_be_nbt(pos.dim, dst_p) else {
+                return wait_or_skip(mut b, "Block entity cannot be swapped!")
+            }
+            raw
+        } else { Vec.new<u8>() }
+        let clr_fl: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS
+            | marrow.SET_BLOCK_UPDATE_CLIENTS
+            | marrow.SET_BLOCK_SUPPRESS_DROPS
+            | marrow.SET_BLOCK_SKIP_BE_SIDEEFFECTS
+        let plc_fl: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS
+            | marrow.SET_BLOCK_UPDATE_CLIENTS
+            | marrow.SET_BLOCK_SUPPRESS_DROPS
+        if s_is_be || d_is_be {
+            // Clear both first with SKIP_BE_SIDEEFFECTS so identical-state chests swap cleanly with zero spill.
+            if !s_air { let _ = marrow.WorldWrite.set_block_flags(ch.dim, src_p.x, src_p.y, src_p.z, 0u32, clr_fl) }
+            if !d_air { let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, 0u32, clr_fl) }
+            if !d_air { let _ = marrow.WorldWrite.set_block_flags(ch.dim, src_p.x, src_p.y, src_p.z, new_s, plc_fl) }
+            if !s_air { let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, new_d, plc_fl) }
+            if d_is_be {
+                let _ = marrow.WorldWrite.set_block_entity_nbt(ch.dim, src_p.x, src_p.y, src_p.z, marrow.BE_NBT_INCLUDE_COMPONENTS, d_nbt.view_of())
+            }
+            if s_is_be {
+                let _ = marrow.WorldWrite.set_block_entity_nbt(pos.dim, dst_p.x, dst_p.y, dst_p.z, marrow.BE_NBT_INCLUDE_COMPONENTS, s_nbt.view_of())
+            }
+        } else {
+            let _ = marrow.WorldWrite.set_block_flags(ch.dim, src_p.x, src_p.y, src_p.z, new_s, plc_fl)
+            let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, new_d, plc_fl)
+            if !d_air { apply_shape_update(ch.dim, src_p, new_s) }
+            if !s_air { apply_shape_update(pos.dim, dst_p, new_d) }
+        }
         b.energy -= rf
         b.last_error = ""
         return .Done

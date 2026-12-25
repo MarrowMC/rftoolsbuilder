@@ -71,7 +71,8 @@ pub fn vehicle_builder_create(
             while x < sx {
                 let sid: u32 = marrow.WorldRead.get_block(ch.dim, ch.min_c.x + x, ch.min_c.y + y, ch.min_c.z + z)
                 if !is_air_state(sid) {
-                    let sname: str = rotate_state_name_basic(cat_state_name(mut cat, sid), vb.rotate)
+                    let rsid: u32 = rotate_state_id_live(mut cat, sid, vb.rotate)
+                    let sname: str = cat_state_name(mut cat, rsid)
                     if !sname.is_empty() {
                         let pi: i32 = -1i32
                         let k: u64 = 0u64
@@ -111,7 +112,7 @@ pub fn vehicle_builder_create(
     true
 }
 
-/// Removes all `invisible_mover` blocks owned by `mv` at `pos`.
+/// Removes all `invisible_mover` blocks (and their `IMITATE_*` shapes) owned by `mv` at `pos`.
 pub fn mover_clear_parked(
     mut cat: BlockCatalog,
     mut owner_map: Map<DimPos, DimPos>,
@@ -124,16 +125,47 @@ pub fn mover_clear_parked(
         let p: Pos3 = mv.parked_blocks[i]
         let dp: DimPos = dpos(pos.dim, p.x, p.y, p.z)
         let _ = owner_map.remove(dp)
+        let _ = marrow.WorldWrite.set_block_imitate(pos.dim, p.x, p.y, p.z, 0u32, 0.0f32, 0u32)
         let sid: u32 = marrow.WorldRead.get_block(pos.dim, p.x, p.y, p.z)
         if cat_base_hash(mut cat, sid) == im_h {
-            marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, 0u32)
+            let _ = marrow.WorldWrite.set_block_flags(pos.dim, p.x, p.y, p.z, 0u32, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
         }
         i += 1u64
     }
     mv.parked_blocks.clear()
 }
 
-/// Places `invisible_mover` blocks for `mv`'s parked `vehicle_card`.
+/// Re-binds `IMITATE_SHAPE | IMITATE_COLLISION_SHAPE` for a parked Mover's `invisible_mover` blocks after `on_world_load`.
+pub fn mover_rebind_imitate(
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mv: MoverState,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if mv.moving || mv.slot_card.is_empty() { return }
+    let vd: VehicleData = read_vehicle_saved(mv.slot_card)
+    let im_h: u64 = rftb_hash(BLK_INVISIBLE_MOVER)
+    let i: u64 = 0u64
+    while i < vd.blocks.len() {
+        let vb: VehicleBlock = vd.blocks[i]
+        i += 1u64
+        let wx: i32 = pos.x + mv.offset.x + vb.rx.to_i32()
+        let wy: i32 = pos.y + mv.offset.y + vb.ry.to_i32()
+        let wz: i32 = pos.z + mv.offset.z + vb.rz.to_i32()
+        if !in_world_bounds(pos.dim, wx, wy, wz) { continue }
+        let cur: u32 = marrow.WorldRead.get_block(pos.dim, wx, wy, wz)
+        if cat_base_hash(mut cat, cur) == im_h && vb.pal_idx.to_u64() < vd.palette.len() {
+            let orig_sid: u32 = cat_state_id(mut cat, vd.palette[vb.pal_idx.to_u64()]) ?? 0u32
+            if orig_sid != 0u32 {
+                let _ = marrow.WorldWrite.set_block_imitate(
+                    pos.dim, wx, wy, wz, orig_sid, 0.0f32,
+                    marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE,
+                )
+            }
+        }
+    }
+}
+
+/// Places `invisible_mover` blocks (imitating each original vehicle block's outline and collision shape) for `mv`.
 pub fn mover_place_parked(
     inv_sid: u32,
     mut cat: BlockCatalog,
@@ -154,7 +186,16 @@ pub fn mover_place_parked(
         if !in_world_bounds(pos.dim, wx, wy, wz) { continue }
         let cur: u32 = marrow.WorldRead.get_block(pos.dim, wx, wy, wz)
         if is_air_state(cur) {
-            marrow.WorldWrite.set_block(pos.dim, wx, wy, wz, inv_sid)
+            let _ = marrow.WorldWrite.set_block_flags(pos.dim, wx, wy, wz, inv_sid, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+            if vb.pal_idx.to_u64() < vd.palette.len() {
+                let orig_sid: u32 = cat_state_id(mut cat, vd.palette[vb.pal_idx.to_u64()]) ?? 0u32
+                if orig_sid != 0u32 {
+                    let _ = marrow.WorldWrite.set_block_imitate(
+                        pos.dim, wx, wy, wz, orig_sid, 0.0f32,
+                        marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE,
+                    )
+                }
+            }
             mv.parked_blocks.push(pos3(wx, wy, wz))
             owner_map.insert(dpos(pos.dim, wx, wy, wz), pos)
         }
@@ -476,7 +517,10 @@ pub fn tick_movers(
         let cy: f64 = dp.y.to_f64() + (mv.dest.y - dp.y).to_f64() * t
         let cz: f64 = dp.z.to_f64() + (mv.dest.z - dp.z).to_f64() * t
 
-        // Move grabbed entities (honoring `want_unmount`).
+        // Move grabbed entities (honoring `want_unmount`) and match platform velocity for smooth client interpolation.
+        let vx: f32 = if elapsed < dur { ((mv.dest.x - dp.x).to_f64() / dur.to_f64()).to_f32() } else { 0.0f32 }
+        let vy: f32 = if elapsed < dur { ((mv.dest.y - dp.y).to_f64() / dur.to_f64()).to_f32() } else { 0.0f32 }
+        let vz: f32 = if elapsed < dur { ((mv.dest.z - dp.z).to_f64() / dur.to_f64()).to_f32() } else { 0.0f32 }
         let kept: Vec<GrabbedEntity> = Vec.with_capacity<GrabbedEntity>(mv.grabbed.len())
         let g: u64 = 0u64
         while g < mv.grabbed.len() {
@@ -492,6 +536,7 @@ pub fn tick_movers(
             let eid: ai.EntityId = ai.EntityId { bits: ge.entity_bits }
             if marrow.WorldRead.entity_get(eid) is .Some(ei) {
                 let _ = marrow.WorldWrite.entity_set_pose(eid, cx + ge.rel_x, cy + ge.rel_y, cz + ge.rel_z, ei.yaw, ei.pitch)
+                let _ = marrow.WorldWrite.entity_set_velocity(eid, vx, vy, vz)
                 kept.push(ge)
             }
         }

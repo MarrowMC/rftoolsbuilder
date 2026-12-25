@@ -1,14 +1,27 @@
 namespace rftoolsbuilder
 
-// Client-side 3D world rendering (`on_world_render_instanced`):
-// 1. Dirty-tracked `Gpu.set_block_mimic` for Shield Projector `MIMIC` mode.
+// Client-side 3D world rendering (`on_world_render_instanced`) and retained `block_scene` helpers:
+// 1. Dirty-tracked `Gpu.set_block_mimic` and batched `Gpu.set_block_tint_batch`
+//    for Shield Projector `MIMIC` mode and 24-bit RGB `shieldColor`.
 // 2. Builder `hilight_mode` wireframe box + active scan voxel (`Gpu.line_draw`)
 //    and floating progress HUD (`Gpu.world_text_draw`, `showProgressHud`).
-// 3. Projector rotating, scaled 3D holographic voxel projection (`Gpu.vfx_draw`,
-//    grayscale + scanline shimmer; full `BlockStateModel` mode awaits GAP-BG2-03).
-// 4. Mover parked and smoothly-interpolated moving vehicle 3D rendering
-//    (`Gpu.vfx_draw` + `Gpu.world_text_draw` for `mover_control` / `mover_status`;
-//    full baked `BlockStateModel` rendering awaits GAP-BG2-03).
+// 3. Projector rotating, scaled 3D projection: full baked `BlockStateModel` mode
+//    via retained `Gpu.block_scene_*` (`SCENE_DRAW_ROTATE_CENTER`, `SCENE_DRAW_GRAYSCALE`,
+//    plus animated scanline ring) and classic translucent voxel hologram mode (`Gpu.vfx_draw`).
+// 4. Mover parked and smoothly-interpolated moving vehicle 3D rendering via
+//    retained `Gpu.block_scene_*` (with `Gpu.world_block_draw` overflow beyond 32 movers)
+//    plus `Gpu.world_text_draw` labels for `mover_control` / `mover_status`.
+
+/// Retained `Gpu.block_scene_*` handle reserved for the active GUI `Ui.block_scene` preview.
+pub const SCENE_ID_GUI_PREVIEW: u32 = 1u32
+/// First retained `block_scene` handle reserved for in-world Projectors (`2..=31`).
+priv const SCENE_ID_PROJ_BASE: u32 = 2u32
+/// Number of retained `block_scene` handles reserved for in-world Projectors.
+priv const SCENE_ID_PROJ_COUNT: u32 = 30u32
+/// First retained `block_scene` handle reserved for in-world Movers (`32..=63`).
+priv const SCENE_ID_MOVER_BASE: u32 = 32u32
+/// Number of retained `block_scene` handles reserved for in-world Movers.
+priv const SCENE_ID_MOVER_COUNT: u32 = 32u32
 
 /// Maximum quads per `Gpu.vfx_draw` call (`400 * 96 = 38,400 B` verts + `9,600 B` indices).
 priv const MAX_QUADS_PER_DRAW: u64 = 400u64
@@ -227,61 +240,335 @@ priv fn push_billboard_text(
     })
 }
 
-/// Reconciles `Gpu.set_block_mimic` entries for all active `MIMIC`-mode Shield Projectors.
-priv fn sync_shield_mimics(mut cs: ClientState) needs { marrow.Gpu } {
+/// Frees all retained `Gpu.block_scene_*` handles when scheduled by `ClientState.reset_session`.
+pub fn flush_pending_scene_free(mut cs: ClientState) needs { marrow.Gpu } {
+    if cs.scenes_need_free {
+        let _ = marrow.Gpu.block_scene_free(0u32)
+        cs.scenes_need_free = false
+        cs.gui_scene_ready = false
+        cs.gui_scene_hash = 0u64
+        cs.proj_scenes = Map.new<DimPos, (u32, u64)>()
+        cs.mover_scenes = Map.new<DimPos, (u32, u64)>()
+    }
+}
+
+/// Computes a fast non-zero FNV-1a-style content hash over a packed voxel slice.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn hash_voxels(vox: [(i16, i16, i16, u32)]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ vox.len()
+    let i: u64 = 0u64
+    while i < vox.len() {
+        let (x, y, z, raw) = vox[i]
+        let p: u64 = (i32_bits(x.to_i32()).to_u64() & 0xFFFFu64)
+            | ((i32_bits(y.to_i32()).to_u64() & 0xFFFFu64) << 16u64)
+            | ((i32_bits(z.to_i32()).to_u64() & 0xFFFFu64) << 32u64)
+        h = (h ^ p) * 1099511628211u64
+        h = (h ^ raw.to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn hash_mover_blocks(bl: [(u8, u8, u8, u32, u8)]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ bl.len()
+    let i: u64 = 0u64
+    while i < bl.len() {
+        let (x, y, z, raw, _pk) = bl[i]
+        let p: u64 = x.to_u64() | (y.to_u64() << 8u64) | (z.to_u64() << 16u64) | (raw.to_u64() << 24u64)
+        h = (h ^ p) * 1099511628211u64
+        i += 1u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Converts packed `(rx, ry, rz, raw)` voxels into `SceneBlock` entries for `Gpu.block_scene_upsert`.
+/// Real `state_id` voxels render with their baked `BlockStateModel` (`0xFFFFFFFF` tint);
+/// untextured primitive-shape voxels render using `fallback_sid` tinted with their `0xRRGGBBFF` color.
+priv fn build_scene_blocks_from_voxels(
+    vox: [(i16, i16, i16, u32)],
+    fallback_sid: u32,
+) -> Vec<marrow.SceneBlock> {
+    let out: Vec<marrow.SceneBlock> = Vec.with_capacity<marrow.SceneBlock>(vox.len())
+    let i: u64 = 0u64
+    while i < vox.len() {
+        let (x, y, z, raw) = vox[i]
+        i += 1u64
+        let sid: u32 = unpack_voxel_sid(raw)
+        if sid != 0u32 {
+            out.push(marrow.scene_block(x, y, z, sid))
+        } else if fallback_sid != 0u32 {
+            let tint: u32 = if (raw & 0xFFu32) != 0u32 { raw } else { 0x66B8_FFFFu32 }
+            out.push(marrow.SceneBlock { x, y, z, pad: 0u16, state_id: fallback_sid, tint_rgba: tint })
+        }
+    }
+    out
+}
+
+/// Uploads `cs.gui_voxels` into `SCENE_ID_GUI_PREVIEW` whenever the voxel content changes.
+pub fn sync_gui_preview_scene(mut cs: ClientState, mut cat: BlockCatalog) -> bool needs { marrow.Gpu, marrow.WorldRead } {
+    flush_pending_scene_free(mut cs)
+    if cs.gui_voxels.is_empty() {
+        if cs.gui_scene_ready {
+            let _ = marrow.Gpu.block_scene_free(SCENE_ID_GUI_PREVIEW)
+            cs.gui_scene_ready = false
+        }
+        cs.gui_scene_hash = 0u64
+        cs.gui_scene_rev = cs.gui_voxels_rev
+        return false
+    }
+    if cs.gui_scene_ready && cs.gui_scene_rev == cs.gui_voxels_rev {
+        return true
+    }
+    cs.gui_scene_rev = cs.gui_voxels_rev
+    let h: u64 = hash_voxels(cs.gui_voxels.view_of())
+    if cs.gui_scene_ready && cs.gui_scene_hash == h {
+        return true
+    }
+    let fb: u32 = cat_preview_cube_sid(mut cat)
+    let sblocks: Vec<marrow.SceneBlock> = build_scene_blocks_from_voxels(cs.gui_voxels.view_of(), fb)
+    if sblocks.is_empty() {
+        if cs.gui_scene_ready {
+            let _ = marrow.Gpu.block_scene_free(SCENE_ID_GUI_PREVIEW)
+            cs.gui_scene_ready = false
+        }
+        cs.gui_scene_hash = 0u64
+        return false
+    }
+    let fl: u32 = marrow.SCENE_CULL_NEIGHBORS | marrow.SCENE_BIOME_TINT | marrow.SCENE_AMBIENT_OCCLUSION
+    let ok: bool = marrow.Gpu.block_scene_upsert(SCENE_ID_GUI_PREVIEW, sblocks.view_of(), fl)
+    cs.gui_scene_ready = ok
+    cs.gui_scene_hash = if ok { h } else { 0u64 }
+    ok
+}
+
+priv fn alloc_scene_id(used: Map<DimPos, (u32, u64)>, base: u32, count: u32) -> u32 {
+    let kv: [DimPos] = used.keys_view()
+    let off: u32 = 0u32
+    while off < count {
+        let cand: u32 = base + off
+        let taken: bool = false
+        let i: u64 = 0u64
+        while i < kv.len() {
+            if used.lookup(kv[i]) is .Some((sid, _h)) {
+                if sid == cand { taken = true; break }
+            }
+            i += 1u64
+        }
+        if !taken { return cand }
+        off += 1u32
+    }
+    0u32
+}
+
+priv fn flush_tint_batch(dim: i32, tint_rgba: u32, mut coords: Vec<i32>) needs { marrow.Gpu } {
+    if !coords.is_empty() {
+        let _ = marrow.Gpu.set_block_tint_batch(dim, tint_rgba, coords.view_of())
+        coords.clear()
+    }
+}
+
+/// Reconciles `Gpu.set_block_mimic` and batched `Gpu.set_block_tint_batch` entries for all active Shield Projectors.
+priv fn sync_shield_visuals(mut cs: ClientState) needs { marrow.Gpu } {
     if !cs.mimics_dirty { return }
     cs.mimics_dirty = false
-    let want: Map<DimPos, u32> = Map.new<DimPos, u32>()
+
+    let want_m: Map<DimPos, u32> = Map.new<DimPos, u32>()
+    let want_t: Map<DimPos, u32> = Map.new<DimPos, u32>()
     let sk: [DimPos] = cs.vis_shields.keys_view()
     let i: u64 = 0u64
     while i < sk.len() {
         if cs.vis_shields.get_view(sk[i]) is .Some(sv) {
             if sv.mimic_active && sv.mimic_state_id != 0u32 {
                 let j: u64 = 0u64
-                while j < sv.blocks.len() && want.len() < 16384u64 {
+                while j < sv.blocks.len() && want_m.len() < 16384u64 {
                     let bp: Pos3 = sv.blocks[j]
-                    want.insert(dpos(sv.pos.dim, bp.x, bp.y, bp.z), sv.mimic_state_id)
+                    want_m.insert(dpos(sv.pos.dim, bp.x, bp.y, bp.z), sv.mimic_state_id)
+                    j += 1u64
+                }
+            } else if sv.tint_rgba != 0u32 {
+                let j: u64 = 0u64
+                while j < sv.blocks.len() && want_t.len() < marrow.BLOCK_TINT_MAX_ENTRIES {
+                    let bp: Pos3 = sv.blocks[j]
+                    want_t.insert(dpos(sv.pos.dim, bp.x, bp.y, bp.z), sv.tint_rgba)
                     j += 1u64
                 }
             }
         }
         i += 1u64
     }
-    if want.is_empty() && cs.applied_mimics.is_empty() {
-        let _ = marrow.Gpu.clear_block_mimics()
-        return
-    }
-    // Remove stale mimics.
-    let ok: [DimPos] = cs.applied_mimics.keys_view()
-    i = 0u64
-    while i < ok.len() {
-        let dp: DimPos = ok[i]
-        if !want.contains(dp) {
-            let _ = marrow.Gpu.set_block_mimic(dp.dim, dp.x, dp.y, dp.z, 0u32)
+
+    // 1. Reconcile mimics. Only call async clear_block_mimics() when want_t is also empty,
+    // because the host's queued mimic-clear packet also clears synchronous block tints.
+    if want_m.is_empty() && cs.applied_mimics.is_empty() {
+        if want_t.is_empty() {
+            let _ = marrow.Gpu.clear_block_mimics()
         }
+    } else {
+        let ok: [DimPos] = cs.applied_mimics.keys_view()
+        i = 0u64
+        while i < ok.len() {
+            let dp: DimPos = ok[i]
+            if !want_m.contains(dp) {
+                let _ = marrow.Gpu.set_block_mimic(dp.dim, dp.x, dp.y, dp.z, 0u32)
+            }
+            i += 1u64
+        }
+        let wk: [DimPos] = want_m.keys_view()
+        i = 0u64
+        while i < wk.len() {
+            let dp: DimPos = wk[i]
+            let sid: u32 = want_m.lookup(dp) ?? 0u32
+            let prev: u32 = cs.applied_mimics.lookup(dp) ?? 0u32
+            if sid != prev {
+                let _ = marrow.Gpu.set_block_mimic(dp.dim, dp.x, dp.y, dp.z, sid)
+            }
+            i += 1u64
+        }
+        cs.applied_mimics = move want_m
+    }
+
+    // 2. Reconcile 24-bit RGB block tints in batches of <= BLOCK_TINT_BATCH_MAX.
+    let max_i32: u64 = marrow.BLOCK_TINT_BATCH_MAX * 3u64
+    if want_t.is_empty() {
+        let empty: [i32; 0] = []
+        let _ = marrow.Gpu.set_block_tint_batch(0i32, 0u32, empty)
+        cs.applied_tints = Map.new<DimPos, u32>()
+    } else {
+        // Clear stale tinted blocks grouped by dimension.
+        let stale_dims: Vec<i32> = Vec.new<i32>()
+        let atk: [DimPos] = cs.applied_tints.keys_view()
+        i = 0u64
+        while i < atk.len() {
+            let dp: DimPos = atk[i]
+            if !want_t.contains(dp) {
+                let seen_d: bool = false
+                let k: u64 = 0u64
+                while k < stale_dims.len() { if stale_dims[k] == dp.dim { seen_d = true; break }; k += 1u64 }
+                if !seen_d { stale_dims.push(dp.dim) }
+            }
+            i += 1u64
+        }
+        let di: u64 = 0u64
+        let coords: Vec<i32> = Vec.new<i32>()
+        while di < stale_dims.len() {
+            let sd: i32 = stale_dims[di]
+            di += 1u64
+            i = 0u64
+            while i < atk.len() {
+                let dp: DimPos = atk[i]
+                if dp.dim == sd && !want_t.contains(dp) {
+                    coords.push(dp.x); coords.push(dp.y); coords.push(dp.z)
+                    if coords.len() >= max_i32 { flush_tint_batch(sd, 0u32, mut coords) }
+                }
+                i += 1u64
+            }
+            flush_tint_batch(sd, 0u32, mut coords)
+        }
+
+        // Apply new or changed tints per Shield Projector.
+        let sk2: [DimPos] = cs.vis_shields.keys_view()
+        i = 0u64
+        while i < sk2.len() {
+            if cs.vis_shields.get_view(sk2[i]) is .Some(sv) {
+                if !sv.mimic_active && sv.tint_rgba != 0u32 {
+                    let j: u64 = 0u64
+                    while j < sv.blocks.len() {
+                        let bp: Pos3 = sv.blocks[j]
+                        let dp: DimPos = dpos(sv.pos.dim, bp.x, bp.y, bp.z)
+                        let prev: u32 = cs.applied_tints.lookup(dp) ?? 0u32
+                        if prev != sv.tint_rgba && want_t.lookup(dp) == .Some(sv.tint_rgba) {
+                            coords.push(bp.x); coords.push(bp.y); coords.push(bp.z)
+                            if coords.len() >= max_i32 { flush_tint_batch(sv.pos.dim, sv.tint_rgba, mut coords) }
+                        }
+                        j += 1u64
+                    }
+                    flush_tint_batch(sv.pos.dim, sv.tint_rgba, mut coords)
+                }
+            }
+            i += 1u64
+        }
+        cs.applied_tints = move want_t
+    }
+}
+
+priv fn prune_stale_scenes(mut cs: ClientState) needs { marrow.Gpu } {
+    if !cs.proj_scenes.is_empty() {
+        let kv: [DimPos] = cs.proj_scenes.keys_view()
+        let dead: Vec<DimPos> = Vec.new<DimPos>()
+        let i: u64 = 0u64
+        while i < kv.len() {
+            let dp: DimPos = kv[i]
+            let keep: bool = match cs.vis_projectors.get_view(dp) {
+                .Some(pv) => pv.projecting && pv.render_models && !pv.voxels.is_empty(),
+                .None => false,
+            }
+            if !keep { dead.push(dp) }
+            i += 1u64
+        }
+        i = 0u64
+        while i < dead.len() {
+            if cs.proj_scenes.remove(dead[i]) is .Some((sid, _h)) {
+                let _ = marrow.Gpu.block_scene_free(sid)
+            }
+            i += 1u64
+        }
+    }
+    if !cs.mover_scenes.is_empty() {
+        let kv: [DimPos] = cs.mover_scenes.keys_view()
+        let dead: Vec<DimPos> = Vec.new<DimPos>()
+        let i: u64 = 0u64
+        while i < kv.len() {
+            let dp: DimPos = kv[i]
+            let keep: bool = match cs.vis_movers.get_view(dp) {
+                .Some(mv) => !mv.blocks.is_empty(),
+                .None => false,
+            }
+            if !keep { dead.push(dp) }
+            i += 1u64
+        }
+        i = 0u64
+        while i < dead.len() {
+            if cs.mover_scenes.remove(dead[i]) is .Some((sid, _h)) {
+                let _ = marrow.Gpu.block_scene_free(sid)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn voxel_bounds(vox: [(i16, i16, i16, u32)]) -> (i32, i32, i32, i32, i32, i32) {
+    let (x0, y0, z0, _r0) = vox[0u64]
+    let mnx: i32 = x0.to_i32(); let mxx: i32 = mnx
+    let mny: i32 = y0.to_i32(); let mxy: i32 = mny
+    let mnz: i32 = z0.to_i32(); let mxz: i32 = mnz
+    let i: u64 = 1u64
+    while i < vox.len() {
+        let (x, y, z, _r) = vox[i]
+        let xi: i32 = x.to_i32(); let yi: i32 = y.to_i32(); let zi: i32 = z.to_i32()
+        if xi < mnx { mnx = xi }; if xi > mxx { mxx = xi }
+        if yi < mny { mny = yi }; if yi > mxy { mxy = yi }
+        if zi < mnz { mnz = zi }; if zi > mxz { mxz = zi }
         i += 1u64
     }
-    // Apply new/changed mimics.
-    let wk: [DimPos] = want.keys_view()
-    i = 0u64
-    while i < wk.len() {
-        let dp: DimPos = wk[i]
-        let sid: u32 = want.lookup(dp) ?? 0u32
-        let prev: u32 = cs.applied_mimics.lookup(dp) ?? 0u32
-        if sid != prev {
-            let _ = marrow.Gpu.set_block_mimic(dp.dim, dp.x, dp.y, dp.z, sid)
-        }
-        i += 1u64
-    }
-    cs.applied_mimics = move want
+    (mnx, mny, mnz, mxx, mxy, mxz)
 }
 
 /// Renders all RFTools Builder 3D world overlays for the current frame.
-pub fn render_world_3d(mut cs: ClientState) needs { marrow.Gpu, marrow.WorldRead } {
-    sync_shield_mimics(mut cs)
-
+pub fn render_world_3d(mut cs: ClientState, mut cat: BlockCatalog) needs { marrow.Gpu, marrow.WorldRead } {
     let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    if dim != cs.last_render_dim {
+        cs.last_render_dim = dim
+        cs.applied_mimics = Map.new<DimPos, u32>()
+        cs.applied_tints = Map.new<DimPos, u32>()
+        cs.mimics_dirty = true
+    }
+    flush_pending_scene_free(mut cs)
+    sync_shield_visuals(mut cs)
+    prune_stale_scenes(mut cs)
     let pt: f32 = if std.f32.is_finite(cam.partial_tick) && cam.partial_tick >= 0.0f32 && cam.partial_tick <= 1.0f32 {
         cam.partial_tick
     } else { 0.0f32 }
@@ -291,6 +578,8 @@ pub fn render_world_3d(mut cs: ClientState) needs { marrow.Gpu, marrow.WorldRead
     cs.scratch.lines.clear()
     cs.scratch.texts.clear()
     cs.scratch.text_pool.clear()
+    let overflow_blocks: Vec<marrow.WorldBlockInstance> = Vec.new<marrow.WorldBlockInstance>()
+    let scene_up_fl: u32 = marrow.SCENE_CULL_NEIGHBORS | marrow.SCENE_BIOME_TINT | marrow.SCENE_AMBIENT_OCCLUSION
 
     // 1. Builders: hilight wireframe + floating HUD.
     let bk: [DimPos] = cs.vis_builders.keys_view()
@@ -325,48 +614,111 @@ pub fn render_world_3d(mut cs: ClientState) needs { marrow.Gpu, marrow.WorldRead
         i += 1u64
     }
 
-    // 2. Projectors: rotating scaled 3D holographic voxel projection.
+    // 2. Projectors: rotating scaled 3D projection (baked `BlockStateModel` scene or translucent voxel hologram).
     let pk: [DimPos] = cs.vis_projectors.keys_view()
     i = 0u64
     while i < pk.len() {
-        if cs.vis_projectors.get_view(pk[i]) is .Some(pv) {
+        let pdp: DimPos = pk[i]
+        i += 1u64
+        if cs.vis_projectors.get_view(pdp) is .Some(pv) {
             if pv.pos.dim == dim && pv.projecting && !pv.voxels.is_empty() {
-                let ox: f64 = pv.pos.x.to_f64() + 0.5f64 - cam.x
-                let oy: f64 = pv.pos.y.to_f64() + 1.2f64 + (pv.offset_int.to_f64() * 0.01f64) - cam.y
-                let oz: f64 = pv.pos.z.to_f64() + 0.5f64 - cam.z
+                let base_wx: f64 = pv.pos.x.to_f64() + 0.5f64
+                let base_wy: f64 = pv.pos.y.to_f64() + 1.2f64 + (pv.offset_int.to_f64() * 0.01f64)
+                let base_wz: f64 = pv.pos.z.to_f64() + 0.5f64
+                let ox: f64 = base_wx - cam.x
+                let oy: f64 = base_wy - cam.y
+                let oz: f64 = base_wz - cam.z
                 if ox * ox + oy * oy + oz * oz < 4096.0f64 {
                     let sc: f32 = (pv.scale_int.to_f32()) * 0.01f32
-                    let half: f32 = sc * 0.48f32
-                    let ang_deg: f64 = pv.angle_int.to_f64() + (if pv.auto_rotate { (cs.tick.to_f64() + pt.to_f64()) * 2.0f64 } else { 0.0f64 })
+                    let raw_ang: f64 = pv.angle_int.to_f64() + (if pv.auto_rotate { (cs.tick.to_f64() + pt.to_f64()) * 2.0f64 } else { 0.0f64 })
+                    let ang_deg: f64 = raw_ang - std.f64.floor(raw_ang / 360.0f64) * 360.0f64
                     let rad: f64 = ang_deg * DEG2RAD
                     let cy: f32 = std.f64.cos(rad).to_f32()
                     let sy: f32 = std.f64.sin(rad).to_f32()
-                    let scan_band: i32 = ((cs.tick / 3u64) % 12u64).to_i32() - 6i32
-                    let j: u64 = 0u64
-                    while j < pv.voxels.len() {
-                        let (vx, vy, vz, col0) = pv.voxels[j]
-                        j += 1u64
-                        let lx: f32 = vx.to_f32() * sc
-                        let ly: f32 = vy.to_f32() * sc
-                        let lz: f32 = vz.to_f32() * sc
-                        let wx: f32 = ox.to_f32() + lx * cy + lz * sy
-                        let wy: f32 = oy.to_f32() + ly
-                        let wz: f32 = oz.to_f32() - lx * sy + lz * cy
-                        let col: u32 = if pv.grayscale { gray_rgba(col0) } else { col0 }
-                        let alpha: u32 = if pv.scanline && vy.to_i32() == scan_band { 245u32 } else { 195u32 }
-                        emit_rot_cube(mut cs.scratch.verts, mut cs.scratch.idxs, wx, wy, wz, half, cy, sy, col, alpha)
+
+                    let drew_scene: bool = false
+                    if pv.render_models {
+                        let vh: u64 = hash_voxels(pv.voxels.view_of())
+                        let (cur_sid, cur_h) = cs.proj_scenes.lookup(pdp) ?? (0u32, 0u64)
+                        let use_sid: u32 = if cur_sid != 0u32 { cur_sid } else { alloc_scene_id(cs.proj_scenes, SCENE_ID_PROJ_BASE, SCENE_ID_PROJ_COUNT) }
+                        if use_sid != 0u32 {
+                            let ready: bool = cur_sid == use_sid && cur_h == vh
+                            if !ready {
+                                let fb: u32 = cat_preview_cube_sid(mut cat)
+                                let sblocks: Vec<marrow.SceneBlock> = build_scene_blocks_from_voxels(pv.voxels.view_of(), fb)
+                                if !sblocks.is_empty() && marrow.Gpu.block_scene_upsert(use_sid, sblocks.view_of(), scene_up_fl) {
+                                    cs.proj_scenes.insert(pdp, (use_sid, vh))
+                                    ready = true
+                                }
+                            }
+                            if ready {
+                                let (mnx, mny, mnz, mxx, mxy, mxz) = voxel_bounds(pv.voxels.view_of())
+                                let sc64: f64 = sc.to_f64()
+                                let cx_b: f64 = (mnx + mxx + 1i32).to_f64() * 0.5f64
+                                let cz_b: f64 = (mnz + mxz + 1i32).to_f64() * 0.5f64
+                                let sox: f64 = base_wx - cx_b * sc64
+                                let soy: f64 = base_wy - mny.to_f64() * sc64
+                                let soz: f64 = base_wz - cz_b * sc64
+                                let dfl: u32 = marrow.SCENE_DRAW_ROTATE_CENTER
+                                    | (if pv.grayscale { marrow.SCENE_DRAW_GRAYSCALE } else { 0u32 })
+                                let _ = marrow.Gpu.block_scene_draw(
+                                    use_sid, [sox, soy, soz], [sc, sc, sc],
+                                    ang_deg.to_f32(), 0xFFFF_FFFFu32, dfl,
+                                )
+                                if pv.scanline {
+                                    let h_span: f32 = (mxy - mny + 1i32).to_f32() * sc
+                                    let phase: f32 = (((cs.tick % 60u64).to_f32() + pt) / 60.0f32)
+                                    let sly: f32 = oy.to_f32() + phase * h_span
+                                    let hx: f32 = (mxx - mnx + 1i32).to_f32() * sc * 0.54f32
+                                    let hz: f32 = (mxz - mnz + 1i32).to_f32() * sc * 0.54f32
+                                    let rx: f32 = hx * cy; let rz: f32 = -hx * sy
+                                    let fx: f32 = hz * sy; let fz: f32 = hz * cy
+                                    let c0x: f32 = ox.to_f32() - rx - fx; let c0z: f32 = oz.to_f32() - rz - fz
+                                    let c1x: f32 = ox.to_f32() + rx - fx; let c1z: f32 = oz.to_f32() + rz - fz
+                                    let c2x: f32 = ox.to_f32() + rx + fx; let c2z: f32 = oz.to_f32() + rz + fz
+                                    let c3x: f32 = ox.to_f32() - rx + fx; let c3z: f32 = oz.to_f32() - rz + fz
+                                    let scol: u32 = if pv.grayscale { 0xE6E6_E6AAu32 } else { 0x66EE_FFAAu32 }
+                                    push_seg(mut cs.scratch.lines, c0x, sly, c0z, c1x, sly, c1z, scol, 1.5f32, marrow.BEAM_PIXEL_WIDTH)
+                                    push_seg(mut cs.scratch.lines, c1x, sly, c1z, c2x, sly, c2z, scol, 1.5f32, marrow.BEAM_PIXEL_WIDTH)
+                                    push_seg(mut cs.scratch.lines, c2x, sly, c2z, c3x, sly, c3z, scol, 1.5f32, marrow.BEAM_PIXEL_WIDTH)
+                                    push_seg(mut cs.scratch.lines, c3x, sly, c3z, c0x, sly, c0z, scol, 1.5f32, marrow.BEAM_PIXEL_WIDTH)
+                                }
+                                drew_scene = true
+                            }
+                        }
+                    }
+
+                    if !drew_scene {
+                        let half: f32 = sc * 0.48f32
+                        let scan_band: i32 = ((cs.tick / 3u64) % 12u64).to_i32() - 6i32
+                        let j: u64 = 0u64
+                        while j < pv.voxels.len() {
+                            let (vx, vy, vz, raw) = pv.voxels[j]
+                            j += 1u64
+                            let col0: u32 = resolve_voxel_color(mut cat, raw)
+                            let lx: f32 = vx.to_f32() * sc
+                            let ly: f32 = vy.to_f32() * sc
+                            let lz: f32 = vz.to_f32() * sc
+                            let wx: f32 = ox.to_f32() + lx * cy + lz * sy
+                            let wy: f32 = oy.to_f32() + ly
+                            let wz: f32 = oz.to_f32() - lx * sy + lz * cy
+                            let col: u32 = if pv.grayscale { gray_rgba(col0) } else { col0 }
+                            let alpha: u32 = if pv.scanline && vy.to_i32() == scan_band { 245u32 } else { 195u32 }
+                            emit_rot_cube(mut cs.scratch.verts, mut cs.scratch.idxs, wx, wy, wz, half, cy, sy, col, alpha)
+                        }
                     }
                 }
             }
         }
-        i += 1u64
     }
 
-    // 3. Movers: parked and smoothly-interpolated moving vehicles + control/status labels.
+    // 3. Movers: parked and smoothly-interpolated moving vehicles (baked `BlockStateModel`s) + control/status labels.
     let mk: [DimPos] = cs.vis_movers.keys_view()
     i = 0u64
     while i < mk.len() {
-        if cs.vis_movers.get_view(mk[i]) is .Some(mv) {
+        let mdp: DimPos = mk[i]
+        i += 1u64
+        if cs.vis_movers.get_view(mdp) is .Some(mv) {
             if mv.pos.dim == dim && !mv.blocks.is_empty() {
                 let t: f64 = if mv.moving && mv.duration_ticks > 0u64 {
                     let dt: f64 = (if cs.tick >= mv.recv_client_tick { (cs.tick - mv.recv_client_tick).to_f64() } else { 0.0f64 }) + pt.to_f64()
@@ -377,33 +729,75 @@ pub fn render_world_3d(mut cs: ClientState) needs { marrow.Gpu, marrow.WorldRead
                 let by: f64 = mv.pos.y.to_f64() + (if mv.moving { (mv.dest.y - mv.pos.y).to_f64() * t } else { 0.0f64 }) + mv.offset.y.to_f64()
                 let bz: f64 = mv.pos.z.to_f64() + (if mv.moving { (mv.dest.z - mv.pos.z).to_f64() * t } else { 0.0f64 }) + mv.offset.z.to_f64()
                 let dx: f64 = bx - cam.x; let dy: f64 = by - cam.y; let dz: f64 = bz - cam.z
-                if dx * dx + dy * dy + dz * dz < 16384.0f64 {
+                let d2: f64 = dx * dx + dy * dy + dz * dz
+                if d2 < 16384.0f64 {
+                    let mh: u64 = hash_mover_blocks(mv.blocks.view_of())
+                    let (cur_sid, cur_h) = cs.mover_scenes.lookup(mdp) ?? (0u32, 0u64)
+                    let use_sid: u32 = if cur_sid != 0u32 { cur_sid } else { alloc_scene_id(cs.mover_scenes, SCENE_ID_MOVER_BASE, SCENE_ID_MOVER_COUNT) }
+                    let drew_mv: bool = false
+                    if use_sid != 0u32 {
+                        let ready: bool = cur_sid == use_sid && cur_h == mh
+                        if !ready {
+                            let fb: u32 = cat_preview_cube_sid(mut cat)
+                            let sblocks: Vec<marrow.SceneBlock> = Vec.with_capacity<marrow.SceneBlock>(mv.blocks.len())
+                            let j: u64 = 0u64
+                            while j < mv.blocks.len() {
+                                let (rx, ry, rz, raw, _pk) = mv.blocks[j]
+                                j += 1u64
+                                let bsid: u32 = unpack_voxel_sid(raw)
+                                let use_b: u32 = if bsid != 0u32 { bsid } else { fb }
+                                if use_b != 0u32 {
+                                    let tint: u32 = if bsid != 0u32 { 0xFFFF_FFFFu32 } else { raw }
+                                    sblocks.push(marrow.SceneBlock {
+                                        x: rx.to_i16(), y: ry.to_i16(), z: rz.to_i16(), pad: 0u16,
+                                        state_id: use_b, tint_rgba: tint,
+                                    })
+                                }
+                            }
+                            if !sblocks.is_empty() && marrow.Gpu.block_scene_upsert(use_sid, sblocks.view_of(), scene_up_fl) {
+                                cs.mover_scenes.insert(mdp, (use_sid, mh))
+                                ready = true
+                            }
+                        }
+                        if ready {
+                            let _ = marrow.Gpu.block_scene_draw(use_sid, [bx, by, bz], [1.0f32, 1.0f32, 1.0f32], 0.0f32, 0xFFFF_FFFFu32, 0u32)
+                            drew_mv = true
+                        }
+                    }
                     let j: u64 = 0u64
                     while j < mv.blocks.len() {
-                        let (rx, ry, rz, col, pkind) = mv.blocks[j]
+                        let (rx, ry, rz, raw, pkind) = mv.blocks[j]
                         j += 1u64
-                        let wx: f64 = bx + rx.to_f64() + 0.5f64
-                        let wy: f64 = by + ry.to_f64() + 0.5f64
-                        let wz: f64 = bz + rz.to_f64() + 0.5f64
-                        emit_rot_cube(
-                            mut cs.scratch.verts, mut cs.scratch.idxs,
-                            (wx - cam.x).to_f32(), (wy - cam.y).to_f32(), (wz - cam.z).to_f32(),
-                            0.5f32, 1.0f32, 0.0f32, col, 250u32,
-                        )
-                        if pkind >= 1u8 && pkind <= 4u8 && dx * dx + dy * dy + dz * dz < 400.0f64 {
-                            let lbl: str = "Control P${pkind} (${mv.stations.len()} stops)"
-                            push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, wx, wy + 0.72f64, wz, 0.013f32, 0xFFFF_A0FFu32, 0x1010_18CCu32, lbl)
-                        } else if pkind == 5u8 && dx * dx + dy * dy + dz * dz < 400.0f64 {
-                            let lbl: str = if mv.moving { "-> ${mv.dest_name}" } else { "@ ${mv.name}" }
-                            push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, wx, wy + 0.72f64, wz, 0.013f32, 0x96FF_C8FFu32, 0x1010_18CCu32, lbl)
+                        let wx0: f64 = bx + rx.to_f64()
+                        let wy0: f64 = by + ry.to_f64()
+                        let wz0: f64 = bz + rz.to_f64()
+                        if !drew_mv && overflow_blocks.len() < marrow.WORLD_BLOCK_MAX_PER_FRAME {
+                            let bsid: u32 = unpack_voxel_sid(raw)
+                            if bsid != 0u32 {
+                                overflow_blocks.push(marrow.world_block_instance(
+                                    [wx0, wy0, wz0], bsid, 0xFFFF_FFFFu32,
+                                    marrow.WORLD_BLOCK_AUTO_LIGHT | marrow.WORLD_BLOCK_BIOME_TINT | marrow.WORLD_BLOCK_INCLUDE_FLUID,
+                                ))
+                            }
+                        }
+                        if d2 < 400.0f64 {
+                            if pkind >= 1u8 && pkind <= 4u8 {
+                                let lbl: str = "Control P${pkind} (${mv.stations.len()} stops)"
+                                push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, wx0 + 0.5f64, wy0 + 1.22f64, wz0 + 0.5f64, 0.013f32, 0xFFFF_A0FFu32, 0x1010_18CCu32, lbl)
+                            } else if pkind == 5u8 {
+                                let lbl: str = if mv.moving { "-> ${mv.dest_name}" } else { "@ ${mv.name}" }
+                                push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, wx0 + 0.5f64, wy0 + 1.22f64, wz0 + 0.5f64, 0.013f32, 0x96FF_C8FFu32, 0x1010_18CCu32, lbl)
+                            }
                         }
                     }
                 }
             }
         }
-        i += 1u64
     }
 
+    if !overflow_blocks.is_empty() {
+        let _ = marrow.Gpu.world_block_draw(overflow_blocks.view_of())
+    }
     flush_vfx(mut cs.scratch.verts, mut cs.scratch.idxs, true)
     if !cs.scratch.lines.is_empty() {
         marrow.Gpu.line_draw(cs.scratch.lines.view_of(), false)
