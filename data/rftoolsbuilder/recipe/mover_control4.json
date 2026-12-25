@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "rftoolsbuilder:mover_control3"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:mover_control4"
+  }
+}

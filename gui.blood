@@ -1,0 +1,1428 @@
+namespace rftoolsbuilder
+
+// 100% clean-room native Minecraft pixel-art UI (`kit_vanilla` + `marrow.Ui`,
+// 0px radius, 9-slice bevels, recessed wells, integer-pixel snapped, GL_NEAREST):
+// All 14 screens (Builder, Shape Card, Chamber Details, Chamber Controller,
+// Shield Projector, Scanner, Composer, Projector, Mover, Mover Controller,
+// Vehicle Builder, Filter Module, Vehicle Module, Config) plus item tooltips.
+//
+// Interactive 2D-projected voxel preview wells are used for Shape Card, Scanner,
+// Composer, and Projector pending Pillar L `GAP-BG2-03` (`Ui.block_scene`).
+
+priv const COL_BACKDROP: u32 = 0x0C0C_0EB8u32
+priv const COL_WHITE: u32 = 0xF2F2_EFFFu32
+priv const COL_GRAY: u32 = 0xB5B5_B0FFu32
+priv const COL_MUTED: u32 = 0x8080_7CFFu32
+priv const COL_OK: u32 = 0x6BD5_86FFu32
+priv const COL_WARN: u32 = 0xF2CF_76FFu32
+priv const COL_ERR: u32 = 0xF174_71FFu32
+priv const COL_AQUA: u32 = 0x7AD7_F0FFu32
+priv const COL_GOLD: u32 = 0xFFAA_00FFu32
+priv const COL_WELL_BG: u32 = 0x1414_16FFu32
+priv const COL_ROW_SEL: u32 = 0x3A4A_5AFFu32
+priv const COL_ROW_HOV: u32 = 0xFFFF_FF1Eu32
+priv const COL_FE_BG: u32 = 0x1212_12FFu32
+priv const COL_FE_FILL: u32 = 0xB81D_34FFu32
+priv const COL_FE_HI: u32 = 0xEA52_69FFu32
+priv const COL_FE_FREE: u32 = 0x4EA8_6BFFu32
+priv const COL_OUTLINE: u32 = 0x0606_06FFu32
+priv const COL_ACTIVE_TAG: u32 = 0x2F5E_3AFFu32
+
+// --- Low-level pixel-snapped drawing helpers ---
+
+priv fn fill_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    if sr.w <= 0.0f32 || sr.h <= 0.0f32 || (rgba & 0xFFu32) == 0u32 { return }
+    marrow.Ui.surface(sr, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT,
+        rgba0: rgba,
+        rgba1: rgba,
+        radius_px: 0u8,
+        border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16),
+        aux: (0u8, 0u8, 0u8, 0u8),
+        flags: 0u8,
+    })
+}
+
+priv fn frame_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    fill_rect(marrow.rect(sr.x, sr.y, sr.w, 1.0f32), rgba)
+    fill_rect(marrow.rect(sr.x, sr.y + sr.h - 1.0f32, sr.w, 1.0f32), rgba)
+    fill_rect(marrow.rect(sr.x, sr.y, 1.0f32, sr.h), rgba)
+    fill_rect(marrow.rect(sr.x + sr.w - 1.0f32, sr.y, 1.0f32, sr.h), rgba)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_in(mx: f32, my: f32, r: marrow.Rect) -> bool {
+    mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+}
+
+priv fn lbl(id: str, text: str, x: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    kit_vanilla.mc_label_styled_sdk(id, text, kit_vanilla.snap_px(x), kit_vanilla.snap_px(y), 1.0f32, rgba, true)
+}
+
+priv fn lbl_center(id: str, text: str, cx: f32, y: f32, rgba: u32) needs { marrow.Ui } {
+    let w: f32 = marrow.Ui.measure_text(text, 0u8, 1.0f32, 0u8)
+    lbl(id, text, cx - w * 0.5f32, y, rgba)
+}
+
+priv fn loc_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Assets.localize(id_hash(key), mut buf)
+    if n > 0u32 && n <= 256u32 {
+        let s: str = std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+        if !s.is_empty() && s != key { return s }
+    }
+    fallback.clone()
+}
+
+priv fn make_item_view(mut cat: BlockCatalog, item_hash: u64, count: u32, meta_id: u32) -> marrow.ItemView needs { marrow.WorldRead, marrow.Data } {
+    if item_hash == 0u64 || count == 0u32 {
+        return marrow.ItemView {
+            id: "", nbt_hash: 0u64, count: 0u32, max_damage: 0u32, damage: 0u32,
+            cooldown01: 0.0f32, glint: false, is_fluid: false, key: 0u64, count_i64: 0i64,
+        }
+    }
+    let id: str = cat_item_name(mut cat, item_hash)
+    let (dmg, max_dmg, glint) = match marrow.WorldRead.item_details_for(item_hash, meta_id) {
+        .Some(d) => (d.damage, d.max_damage, d.enchant_count > 0u32),
+        .None => (0u32, 0u32, false),
+    }
+    let sh: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(item_hash), amount: count.to_i64(), aux_val: meta_id.to_u64(),
+    }
+    marrow.ItemView {
+        id: move id, nbt_hash: meta_id.to_u64(), count, max_damage: max_dmg, damage: dmg,
+        cooldown01: 0.0f32, glint, is_fluid: false, key: marrow.stack_handle_icon_key(sh), count_i64: count.to_i64(),
+    }
+}
+
+priv fn send_slot_click(is_player: bool, slot: u8, act: marrow.SlotAction) needs { marrow.Net } {
+    let (ck, arg, ok) = match act {
+        .PickupAll => (CLICK_LEFT, 0u8, true),
+        .PlaceAll => (CLICK_LEFT, 0u8, true),
+        .PickupHalf => (CLICK_RIGHT, 0u8, true),
+        .PlaceOne => (CLICK_RIGHT, 0u8, true),
+        .QuickMove => (CLICK_QUICK, 0u8, true),
+        .PickupAllMatching => (CLICK_GATHER, 0u8, true),
+        .HotbarSwap { bar_slot } => (CLICK_HOTBAR, bar_slot, true),
+        .Drop { full_stack } => (CLICK_DROP, if full_stack { 1u8 } else { 0u8 }, true),
+        _ => (0u8, 0u8, false),
+    }
+    if !ok { return }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_byte(C2S_SLOT_CLICK)
+    w_bool(mut b, is_player)
+    b.push_byte(slot)
+    b.push_byte(ck)
+    b.push_byte(arg)
+    let _ = send_c2s_bytes(b)
+}
+
+/// Draws a chunky vertical recessed FE energy bar and returns a hover tooltip string if hovered.
+priv fn draw_energy_bar(r: marrow.Rect, energy: i64, max_energy: i64, free_energy: bool, mx: f32, my: f32) -> str needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    fill_rect(sr, COL_OUTLINE)
+    let inner: marrow.Rect = marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32)
+    fill_rect(inner, COL_FE_BG)
+    if free_energy {
+        fill_rect(inner, COL_FE_FREE)
+    } else if max_energy > 0i64 && energy > 0i64 {
+        let e: i64 = clamp_i64(energy, 0i64, max_energy)
+        let fh: f32 = kit_vanilla.snap_px((inner.h * e.to_f64().to_f32()) / max_energy.to_f64().to_f32())
+        if fh > 0.0f32 {
+            let fy: f32 = inner.y + inner.h - fh
+            fill_rect(marrow.rect(inner.x, fy, inner.w, fh), COL_FE_FILL)
+            if inner.w >= 4.0f32 {
+                fill_rect(marrow.rect(inner.x + 1.0f32, fy, 1.0f32, fh), COL_FE_HI)
+            }
+        }
+    }
+    // Crisp 4px horizontal tick notches.
+    let ty: f32 = inner.y + 4.0f32
+    while ty < inner.y + inner.h - 1.0f32 {
+        fill_rect(marrow.rect(inner.x, ty, inner.w, 1.0f32), 0x0000_0044u32)
+        ty += 4.0f32
+    }
+    if pt_in(mx, my, sr) {
+        if free_energy { "Energy: 0 FE mode (free)" } else { "Energy: ${energy} / ${max_energy} FE" }
+    } else { "" }
+}
+
+/// Draws a standard 9x3 + 9 player inventory grid at `(x, y)` (`162 x 76` px).
+/// Updates `(hov_hash, hov_meta)` when a non-empty slot is hovered.
+priv fn draw_player_inv(
+    th: kit_vanilla.VanillaTheme,
+    mut cat: BlockCatalog,
+    prefix: str,
+    x: f32,
+    y: f32,
+    mx: f32,
+    my: f32,
+    mut hov_hash: u64,
+    mut hov_meta: u32,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let row: u16 = 0u16
+    while row < 3u16 {
+        let col: u16 = 0u16
+        while col < 9u16 {
+            let sl: u16 = 9u16 + row * 9u16 + col
+            let sr: marrow.Rect = marrow.rect(x + col.to_f32() * 18.0f32, y + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, sl)
+            let ih: u64 = if marrow.stack_handle_is_empty(sh) { 0u64 } else { sh.key.bits }
+            let cnt: u32 = if ih == 0u64 || sh.amount <= 0i64 { 0u32 } else { sh.amount.to_u32() }
+            let mid: u32 = if ih == 0u64 { 0u32 } else { stack_meta_id(sh) }
+            let iv: marrow.ItemView = make_item_view(mut cat, ih, cnt, mid)
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "${prefix}.p${sl}", iv, 0u8, sr)
+            if cnt > 0u32 && pt_in(mx, my, sr) { hov_hash = ih; hov_meta = mid }
+            send_slot_click(true, sl.to_u8(), act)
+            col += 1u16
+        }
+        row += 1u16
+    }
+    let hy: f32 = y + 58.0f32
+    let col: u16 = 0u16
+    while col < 9u16 {
+        let sr: marrow.Rect = marrow.rect(x + col.to_f32() * 18.0f32, hy, 18.0f32, 18.0f32)
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, col)
+        let ih: u64 = if marrow.stack_handle_is_empty(sh) { 0u64 } else { sh.key.bits }
+        let cnt: u32 = if ih == 0u64 || sh.amount <= 0i64 { 0u32 } else { sh.amount.to_u32() }
+        let mid: u32 = if ih == 0u64 { 0u32 } else { stack_meta_id(sh) }
+        let iv: marrow.ItemView = make_item_view(mut cat, ih, cnt, mid)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "${prefix}.h${col}", iv, 0u8, sr)
+        if cnt > 0u32 && pt_in(mx, my, sr) { hov_hash = ih; hov_meta = mid }
+        send_slot_click(true, col.to_u8(), act)
+        col += 1u16
+    }
+}
+
+priv fn draw_machine_slot(
+    th: kit_vanilla.VanillaTheme,
+    mut cat: BlockCatalog,
+    id: str,
+    slot_idx: u8,
+    sn: SlotSnap,
+    x: f32,
+    y: f32,
+    mx: f32,
+    my: f32,
+    mut hov_hash: u64,
+    mut hov_meta: u32,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let sr: marrow.Rect = marrow.rect(x, y, 18.0f32, 18.0f32)
+    let iv: marrow.ItemView = make_item_view(mut cat, sn.item_hash, sn.count, sn.meta_id)
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, id, iv, 0u8, sr)
+    if sn.count > 0u32 && pt_in(mx, my, sr) { hov_hash = sn.item_hash; hov_meta = sn.meta_id }
+    send_slot_click(false, slot_idx, act)
+}
+
+priv fn slot_at(cs: ClientState, idx: u64) -> SlotSnap {
+    if idx < cs.slots.len() { cs.slots[idx] } else { SlotSnap.empty() }
+}
+
+/// Draws a compact `[-][val][+]` integer stepper (returns updated value; sets `focused` if edited).
+priv fn draw_stepper(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: i32,
+    lo: i32,
+    hi: i32,
+    step: i32,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> (i32, bool) needs { marrow.Ui } {
+    let out: i32 = val
+    let changed: bool = false
+    lbl("${id}.l", label, x, y + 4.0f32, COL_GRAY)
+    let bx: f32 = x + 12.0f32
+    let bw: f32 = 14.0f32
+    let vw: f32 = w - 12.0f32 - bw * 2.0f32 - 2.0f32
+    if kit_vanilla.mc_button_sdk(th, "${id}.m", "-", val > lo, marrow.rect(bx, y, bw, 16.0f32)) {
+        out = clamp_i32(val - step, lo, hi); changed = true
+    }
+    let vr: marrow.Rect = marrow.rect(bx + bw + 1.0f32, y, vw, 16.0f32)
+    fill_rect(vr, COL_WELL_BG)
+    frame_1px(vr, 0x3838_38FFu32)
+    lbl_center("${id}.v", "${out}", vr.x + vr.w * 0.5f32, y + 4.0f32, COL_WHITE)
+    if kit_vanilla.mc_button_sdk(th, "${id}.p", "+", val < hi, marrow.rect(vr.x + vw + 1.0f32, y, bw, 16.0f32)) {
+        out = clamp_i32(val + step, lo, hi); changed = true
+    }
+    (out, changed)
+}
+
+/// Draws a toggle button with a subtle green active border/indicator.
+priv fn draw_toggle_btn(th: kit_vanilla.VanillaTheme, id: str, label: str, on: bool, r: marrow.Rect) -> bool needs { marrow.Ui } {
+    let txt: str = if on { "${label}:ON" } else { "${label}:OFF" }
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, id, txt, true, r)
+    if on {
+        fill_rect(marrow.rect(r.x + 2.0f32, r.y + r.h - 3.0f32, r.w - 4.0f32, 1.0f32), COL_OK)
+    }
+    clicked
+}
+
+/// Draws an interactive drag-to-orbit, scroll-to-zoom 3D voxel preview inside a recessed well.
+/// (Full textured `BlockStateModel` depth-buffered preview awaits `GAP-BG2-03` `Ui.block_scene`.)
+priv fn draw_voxel_preview(
+    th: kit_vanilla.VanillaTheme,
+    mut cs: ClientState,
+    id: str,
+    r: marrow.Rect,
+    mx: f32,
+    my: f32,
+    btns: u32,
+    scroll: f32,
+) needs { marrow.Ui } {
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "${id}.w", r)
+    fill_rect(inner, COL_WELL_BG)
+    let lmb: bool = (btns & 1u32) != 0u32
+    let prev_lmb: bool = (cs.prev_mouse_btns & 1u32) != 0u32
+    if lmb && !prev_lmb && pt_in(mx, my, inner) { cs.prev_dragging = true }
+    if !lmb { cs.prev_dragging = false }
+    if cs.prev_dragging {
+        cs.prev_yaw += (mx - cs.prev_mx) * 1.4f32
+        cs.prev_pitch += (my - cs.prev_my) * 1.1f32
+        if cs.prev_pitch < -85.0f32 { cs.prev_pitch = -85.0f32 }
+        if cs.prev_pitch > 85.0f32 { cs.prev_pitch = 85.0f32 }
+    }
+    if pt_in(mx, my, inner) && scroll != 0.0f32 {
+        cs.prev_zoom += scroll * 0.12f32
+        if cs.prev_zoom < 0.4f32 { cs.prev_zoom = 0.4f32 }
+        if cs.prev_zoom > 3.0f32 { cs.prev_zoom = 3.0f32 }
+    }
+
+    marrow.Ui.push_clip(inner)
+    if cs.gui_voxels.is_empty() {
+        lbl_center("${id}.e", "No preview", inner.x + inner.w * 0.5f32, inner.y + inner.h * 0.5f32 - 4.0f32, COL_MUTED)
+        marrow.Ui.pop_clip()
+        return
+    }
+    // Compute max extent for auto-fit.
+    let max_e: i32 = 1i32
+    let i: u64 = 0u64
+    while i < cs.gui_voxels.len() {
+        let (vx, vy, vz, _c) = cs.gui_voxels[i]
+        let ax: i32 = if vx < 0i16 { -vx.to_i32() } else { vx.to_i32() }
+        let ay: i32 = if vy < 0i16 { -vy.to_i32() } else { vy.to_i32() }
+        let az: i32 = if vz < 0i16 { -vz.to_i32() } else { vz.to_i32() }
+        if ax > max_e { max_e = ax }
+        if ay > max_e { max_e = ay }
+        if az > max_e { max_e = az }
+        i += 1u64
+    }
+    let min_side: f32 = if inner.w < inner.h { inner.w } else { inner.h }
+    let span: f32 = (max_e * 2i32 + 2i32).to_f32()
+    let scale: f32 = (min_side * 0.62f32 / span) * cs.prev_zoom
+    let px_sz: f32 = if scale < 2.0f32 { 2.0f32 } else { kit_vanilla.snap_px(scale + 0.6f32) }
+
+    let cyaw: f64 = std.f64.cos(cs.prev_yaw.to_f64() * DEG2RAD)
+    let syaw: f64 = std.f64.sin(cs.prev_yaw.to_f64() * DEG2RAD)
+    let cpit: f64 = std.f64.cos(cs.prev_pitch.to_f64() * DEG2RAD)
+    let spit: f64 = std.f64.sin(cs.prev_pitch.to_f64() * DEG2RAD)
+    let cx: f32 = inner.x + inner.w * 0.5f32
+    let cy: f32 = inner.y + inner.h * 0.5f32
+
+    // Painter's sort back-to-front (capped at 384 voxels -> tiny insertion sort).
+    let proj: Vec<(f32, f32, f32, u32)> = Vec.with_capacity<(f32, f32, f32, u32)>(cs.gui_voxels.len())
+    i = 0u64
+    while i < cs.gui_voxels.len() {
+        let (vx, vy, vz, col) = cs.gui_voxels[i]
+        i += 1u64
+        let x0: f64 = vx.to_f64(); let y0: f64 = vy.to_f64(); let z0: f64 = vz.to_f64()
+        let x1: f64 = x0 * cyaw + z0 * syaw
+        let z1: f64 = -x0 * syaw + z0 * cyaw
+        let y2: f64 = y0 * cpit - z1 * spit
+        let z2: f64 = y0 * spit + z1 * cpit
+        let sx: f32 = cx + x1.to_f32() * scale - px_sz * 0.5f32
+        let sy: f32 = cy - y2.to_f32() * scale - px_sz * 0.5f32
+        proj.push((z2.to_f32(), sx, sy, col))
+    }
+    let a: u64 = 1u64
+    while a < proj.len() {
+        let key: (f32, f32, f32, u32) = proj[a]
+        let (kz, _kx, _ky, _kc) = key
+        let j: u64 = a
+        while j > 0u64 {
+            let (pz, _px, _py, _pc) = proj[j - 1u64]
+            if pz <= kz { break }
+            proj[j] = proj[j - 1u64]
+            j -= 1u64
+        }
+        proj[j] = key
+        a += 1u64
+    }
+    let max_ef: f32 = max_e.to_f32() + 1.0f32
+    i = 0u64
+    while i < proj.len() {
+        let (z2, sx, sy, col) = proj[i]
+        i += 1u64
+        let norm: f32 = (z2 / max_ef + 1.0f32) * 0.5f32
+        let sh: u32 = clamp_i32(130i32 + (norm * 125.0f32).to_i32(), 110i32, 255i32).to_u32()
+        let sc: u32 = shade_rgba(col, sh, 255u32)
+        fill_rect(marrow.rect(sx, sy, px_sz, px_sz), sc)
+        if px_sz >= 4.0f32 {
+            fill_rect(marrow.rect(sx, sy, px_sz, 1.0f32), shade_rgba(col, 255u32, 255u32))
+            fill_rect(marrow.rect(sx, sy + px_sz - 1.0f32, px_sz, 1.0f32), shade_rgba(col, 95u32, 255u32))
+        }
+    }
+    marrow.Ui.pop_clip()
+}
+
+priv fn localized_item_title(nm: str) -> str needs { marrow.Assets } {
+    let dotted: str = nm.replace(":", ".")
+    let ik: str = "item.${dotted}"
+    let iv: str = loc_or(ik, "")
+    if !iv.is_empty() { return iv }
+    let bk: str = "block.${dotted}"
+    let bv: str = loc_or(bk, "")
+    if !bv.is_empty() { return bv }
+    nm.clone()
+}
+
+priv fn draw_cursor_and_tip(
+    mut cat: BlockCatalog,
+    cs: ClientState,
+    mx: f32,
+    my: f32,
+    tip: str,
+    hov_hash: u64,
+    hov_meta: u32,
+) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data } {
+    if cs.cursor.count > 0u32 && cs.cursor.item_hash != 0u64 {
+        let iv: marrow.ItemView = make_item_view(mut cat, cs.cursor.item_hash, cs.cursor.count, cs.cursor.meta_id)
+        marrow.Ui.item("rftb.cursor", iv, marrow.rect(mx - 8.0f32, my - 8.0f32, 16.0f32, 16.0f32))
+        return
+    }
+    let empty: [str; 0] = []
+    if !tip.is_empty() {
+        kit_vanilla.mc_tooltip_sdk("rftb.tip", tip, empty)
+    } else if hov_hash != 0u64 {
+        let nm: str = cat_item_name(mut cat, hov_hash)
+        if !nm.is_empty() {
+            let title: str = localized_item_title(nm)
+            let extra: Vec<(str, u32)> = build_rftb_tooltip(hov_hash, hov_meta, cs.cfg, true)
+            let sub: Vec<str> = Vec.with_capacity<str>(extra.len())
+            let i: u64 = 0u64
+            while i < extra.len() { sub.push(extra[i].0.clone()); i += 1u64 }
+            kit_vanilla.mc_tooltip_sdk("rftb.itip", title, sub.view_of())
+        }
+    }
+}
+
+priv fn rs_label(r: RedstoneMode) -> str {
+    match r { .Ignored => "RS:Ign", .Off => "RS:Off", .On => "RS:On" }
+}
+priv fn rs_next(r: RedstoneMode) -> u8 { (rs_to_u8(r) + 1u8) % 3u8 }
+
+priv fn bmode_label(m: BuilderMode) -> str {
+    match m { .Copy => "Copy", .Move => "Move", .Swap => "Swap", .Back => "Back", .Collect => "Collect" }
+}
+priv fn anchor_label(a: AnchorMode) -> str {
+    match a { .Sw => "SW", .Se => "SE", .Nw => "NW", .Ne => "NE" }
+}
+priv fn rot_label(r: RotateMode) -> str {
+    match r { .Rot0 => "0", .Rot90 => "90", .Rot180 => "180", .Rot270 => "270" }
+}
+priv fn shrm_label(r: ShieldRenderMode) -> str {
+    match r { .Invisible => "Invis", .Shield => "Shield", .Mimic => "Mimic", .Transp => "Transp", .Solid => "Solid" }
+}
+priv fn sfk_label(k: ShieldFilterKind) -> str {
+    match k { .All => "All", .Hostile => "Hostile", .Passive => "Passive", .Player => "Player", .Item => "Item" }
+}
+priv fn sact_label(a: u8) -> str {
+    match a & 3u8 { 0u8 => "Pass", 1u8 => "Solid", 2u8 => "Dmg", _ => "Sol+Dmg" }
+}
+priv fn pop_label(o: ProjectorOp) -> str {
+    match o {
+        .None => "-", .On => "On", .Off => "Off", .Scan => "Scn",
+        .Offset => "Ofs", .Rot => "Rot", .Scale => "Scl", .GrayOn => "Gr+", .GrayOff => "Gr-",
+    }
+}
+
+priv fn send_builder_set(field: u8, val: u8) needs { marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(C2S_BUILDER_SET); b.push_byte(field); b.push_byte(val)
+    let _ = send_c2s_bytes(b)
+}
+
+priv fn send_shield_set(sub: u8, val: u32) needs { marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_byte(C2S_SHIELD_SET); b.push_byte(sub); b.push_u32_le(val)
+    let _ = send_c2s_bytes(b)
+}
+
+priv fn send_shape_card(cd: ShapeCardData) needs { marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(C2S_SHAPE_CARD_SET)
+    w_shape_card(mut b, cd)
+    let _ = send_c2s_bytes(b)
+}
+
+// --- 14 Screens ---
+
+priv fn draw_builder(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 256.0f32; let ph: f32 = 216.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.b.p", "Builder", marrow.rect(px, py, pw, ph))
+
+    let tip: str = draw_energy_bar(marrow.rect(px + 8.0f32, py + 20.0f32, 12.0f32, 102.0f32), cs.b_energy, cs.b_max_energy, cs.cfg.free_energy, mx, my)
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    // Card + Filter slots
+    lbl("rftb.b.lc", "Card", px + 26.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.b.s0", 0u8, slot_at(cs, 0u64), px + 26.0f32, py + 31.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.b.lf", "Filter", px + 26.0f32, py + 53.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.b.s1", 1u8, slot_at(cs, 1u64), px + 26.0f32, py + 64.0f32, mx, my, mut hh, mut hm)
+
+    let has_sc: bool = card_is_shape(card_type_of(slot_at(cs, 0u64).item_hash))
+    if kit_vanilla.mc_button_sdk(th, "rftb.b.edit", "Edit", has_sc, marrow.rect(px + 24.0f32, py + 86.0f32, 34.0f32, 16.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+        b.push_byte(C2S_BUILDER_OPEN_CARD)
+        let _ = send_c2s_bytes(b)
+    }
+
+    // Mode / Anchor / Rotate / Redstone row
+    let rx: f32 = px + 64.0f32
+    if kit_vanilla.mc_button_sdk(th, "rftb.b.mode", bmode_label(cs.b_mode), true, marrow.rect(rx, py + 20.0f32, 54.0f32, 18.0f32)) {
+        send_builder_set(0u8, (bmode_to_u8(cs.b_mode) + 1u8) % 5u8)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.b.anc", "A:${anchor_label(cs.b_anchor)}", true, marrow.rect(rx + 58.0f32, py + 20.0f32, 38.0f32, 18.0f32)) {
+        send_builder_set(1u8, (anchor_to_u8(cs.b_anchor) + 1u8) % 4u8)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.b.rot", "R:${rot_label(cs.b_rotate)}", true, marrow.rect(rx + 100.0f32, py + 20.0f32, 38.0f32, 18.0f32)) {
+        send_builder_set(2u8, (rot_to_u8(cs.b_rotate) + 1u8) % 4u8)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.b.rs", rs_label(cs.b_rs), true, marrow.rect(rx + 142.0f32, py + 20.0f32, 42.0f32, 18.0f32)) {
+        send_builder_set(3u8, rs_next(cs.b_rs))
+    }
+
+    // 6 toggle buttons (2 rows of 3)
+    let fl: u8 = cs.b_flags
+    if draw_toggle_btn(th, "rftb.b.sup", "Prev", (fl & 2u8) != 0u8, marrow.rect(rx, py + 42.0f32, 58.0f32, 18.0f32)) {
+        send_builder_set(5u8, if (fl & 2u8) != 0u8 { 0u8 } else { 1u8 })
+    }
+    if draw_toggle_btn(th, "rftb.b.hil", "Box", (fl & 32u8) != 0u8, marrow.rect(rx + 62.0f32, py + 42.0f32, 58.0f32, 18.0f32)) {
+        send_builder_set(9u8, if (fl & 32u8) != 0u8 { 0u8 } else { 1u8 })
+    }
+    if draw_toggle_btn(th, "rftb.b.loop", "Loop", (fl & 8u8) != 0u8, marrow.rect(rx + 124.0f32, py + 42.0f32, 60.0f32, 18.0f32)) {
+        send_builder_set(7u8, if (fl & 8u8) != 0u8 { 0u8 } else { 1u8 })
+    }
+    if draw_toggle_btn(th, "rftb.b.wait", "Wait", (fl & 16u8) != 0u8, marrow.rect(rx, py + 64.0f32, 58.0f32, 18.0f32)) {
+        send_builder_set(8u8, if (fl & 16u8) != 0u8 { 0u8 } else { 1u8 })
+    }
+    if draw_toggle_btn(th, "rftb.b.ent", "Ent", (fl & 4u8) != 0u8, marrow.rect(rx + 62.0f32, py + 64.0f32, 58.0f32, 18.0f32)) {
+        send_builder_set(6u8, if (fl & 4u8) != 0u8 { 0u8 } else { 1u8 })
+    }
+    if draw_toggle_btn(th, "rftb.b.sil", "Mute", (fl & 1u8) != 0u8, marrow.rect(rx + 124.0f32, py + 64.0f32, 60.0f32, 18.0f32)) {
+        send_builder_set(4u8, if (fl & 1u8) != 0u8 { 0u8 } else { 1u8 })
+    }
+
+    if kit_vanilla.mc_button_sdk(th, "rftb.b.rst", "Restart", true, marrow.rect(rx, py + 86.0f32, 62.0f32, 16.0f32)) {
+        send_builder_set(10u8, 1u8)
+    }
+    let prog_txt: str = if cs.b_total > 0u64 {
+        "${cs.b_done}/${cs.b_total}"
+    } else { "Idle" }
+    lbl("rftb.b.pr", prog_txt, rx + 68.0f32, py + 90.0f32, if cs.b_running { COL_AQUA } else { COL_GRAY })
+
+    // Status bar well
+    let sw: marrow.Rect = marrow.rect(px + 24.0f32, py + 106.0f32, pw - 32.0f32, 16.0f32)
+    fill_rect(sw, COL_WELL_BG)
+    frame_1px(sw, 0x3838_38FFu32)
+    let st_txt: str = if !cs.b_error.is_empty() { cs.b_error.clone() }
+        else if cs.b_running { "Running..." }
+        else if cs.b_total > 0u64 && cs.b_done < cs.b_total && cs.b_rs != .Ignored { "Waiting for redstone" }
+        else if cs.b_done > 0u64 && cs.b_done >= cs.b_total { "Finished" }
+        else { "Ready (chest/tank above or below)" }
+    let st_col: u32 = if !cs.b_error.is_empty() { COL_WARN } else if cs.b_running { COL_OK } else { COL_GRAY }
+    marrow.Ui.push_clip(marrow.rect(sw.x + 2.0f32, sw.y + 1.0f32, sw.w - 4.0f32, sw.h - 2.0f32))
+    lbl("rftb.b.st", st_txt, sw.x + 4.0f32, sw.y + 4.0f32, st_col)
+    marrow.Ui.pop_clip()
+
+    draw_player_inv(th, mut cat, "rftb.b", px + 47.0f32, py + 130.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, tip, hh, hm)
+}
+
+priv fn draw_shape_card(mut cs: ClientState, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32, shift: bool) needs { marrow.Ui, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 340.0f32; let ph: f32 = 224.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.sc.p", "Shape Card", marrow.rect(px, py, pw, ph))
+
+    let cd: ShapeCardData = cs.card_data.clone_data()
+    let dirty: bool = false
+    let step: i32 = if shift { 10i32 } else { 1i32 }
+
+    // Left: shape selector + solid/hollow + dim/offset + void toggles
+    let lx: f32 = px + 8.0f32
+    if kit_vanilla.mc_button_sdk(th, "rftb.sc.prev", "<", true, marrow.rect(lx, py + 20.0f32, 16.0f32, 18.0f32)) {
+        let cur: u8 = shape_to_u8(cd.shape)
+        let nxt: u8 = (cur + SHAPE_COUNT - 1u8) % SHAPE_COUNT
+        if shape_from_u8(nxt) is .Some(ns) { cd.shape = ns; dirty = true }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sc.sh", shape_label(cd.shape), true, marrow.rect(lx + 18.0f32, py + 20.0f32, 112.0f32, 18.0f32)) {
+        let nxt: u8 = (shape_to_u8(cd.shape) + 1u8) % SHAPE_COUNT
+        if shape_from_u8(nxt) is .Some(ns) { cd.shape = ns; dirty = true }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sc.next", ">", true, marrow.rect(lx + 132.0f32, py + 20.0f32, 16.0f32, 18.0f32)) {
+        let nxt: u8 = (shape_to_u8(cd.shape) + 1u8) % SHAPE_COUNT
+        if shape_from_u8(nxt) is .Some(ns) { cd.shape = ns; dirty = true }
+    }
+    let sol_lbl: str = if cd.solid { "Solid" } else { "Hollow" }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sc.sol", sol_lbl, true, marrow.rect(lx + 152.0f32, py + 20.0f32, 46.0f32, 18.0f32)) {
+        cd.solid = !cd.solid; dirty = true
+    }
+
+    let md: i32 = cs.cfg.max_builder_dim
+    let mo: i32 = cs.cfg.max_builder_offset
+    lbl("rftb.sc.ld", "Dimension", lx, py + 44.0f32, COL_AQUA)
+    let (dx, c1) = draw_stepper(th, "rftb.sc.dx", "X", cd.dim.x, 1i32, md, step, lx, py + 56.0f32, 96.0f32)
+    let (dy, c2) = draw_stepper(th, "rftb.sc.dy", "Y", cd.dim.y, 1i32, if md > 384i32 { 384i32 } else { md }, step, lx, py + 74.0f32, 96.0f32)
+    let (dz, c3) = draw_stepper(th, "rftb.sc.dz", "Z", cd.dim.z, 1i32, md, step, lx, py + 92.0f32, 96.0f32)
+    if c1 || c2 || c3 { cd.dim = pos3(dx, dy, dz); dirty = true }
+
+    let ox0: f32 = lx + 102.0f32
+    lbl("rftb.sc.lo", "Offset", ox0, py + 44.0f32, COL_AQUA)
+    let (ox, c4) = draw_stepper(th, "rftb.sc.ox", "X", cd.offset.x, -mo, mo, step, ox0, py + 56.0f32, 96.0f32)
+    let (oy, c5) = draw_stepper(th, "rftb.sc.oy", "Y", cd.offset.y, -mo, mo, step, ox0, py + 74.0f32, 96.0f32)
+    let (oz, c6) = draw_stepper(th, "rftb.sc.oz", "Z", cd.offset.z, -mo, mo, step, ox0, py + 92.0f32, 96.0f32)
+    if c4 || c5 || c6 { cd.offset = pos3(ox, oy, oz); dirty = true }
+
+    // Void material toggles (7 upstream + Tag match)
+    lbl("rftb.sc.lv", "Void (quarry)", lx, py + 116.0f32, COL_GRAY)
+    let vnames: [(str, u8); 7] = [
+        ("Stone", VOID_STONE), ("Cobbl", VOID_COBBLE), ("Dirt", VOID_DIRT), ("Sand", VOID_SAND),
+        ("Gravl", VOID_GRAVEL), ("Nethr", VOID_NETHERRACK), ("EndSt", VOID_ENDSTONE),
+    ]
+    let vi: u64 = 0u64
+    while vi < 7u64 {
+        let (vn, bit) = vnames[vi]
+        let col: f32 = (vi % 4u64).to_f32()
+        let row: f32 = (vi / 4u64).to_f32()
+        let vr: marrow.Rect = marrow.rect(lx + col * 50.0f32, py + 128.0f32 + row * 19.0f32, 48.0f32, 17.0f32)
+        let on: bool = (cd.void_mask & bit) != 0u8
+        if kit_vanilla.mc_button_sdk(th, "rftb.sc.v${vi}", vn, true, vr) {
+            cd.void_mask = cd.void_mask ^ bit; dirty = true
+        }
+        if on { fill_rect(marrow.rect(vr.x + 2.0f32, vr.y + vr.h - 3.0f32, vr.w - 4.0f32, 1.0f32), COL_ERR) }
+        vi += 1u64
+    }
+    let tr: marrow.Rect = marrow.rect(lx + 150.0f32, py + 147.0f32, 48.0f32, 17.0f32)
+    if kit_vanilla.mc_button_sdk(th, "rftb.sc.tag", "Tags", true, tr) {
+        cd.tag_matching = !cd.tag_matching; dirty = true
+    }
+    if cd.tag_matching { fill_rect(marrow.rect(tr.x + 2.0f32, tr.y + tr.h - 3.0f32, tr.w - 4.0f32, 1.0f32), COL_OK) }
+
+    // Block count readout
+    let cnt: i64 = count_prim_blocks(cd.shape, cd.solid, cd.dim, 65536u64)
+    let cnt_str: str = if cd.shape == .Scan { "Scan ID: ${cd.scan_id}" }
+        else if cd.shape == .Composition { "Children: ${cd.children.len()}" }
+        else if cnt >= 0i64 { "Blocks: ${cnt}" }
+        else { "Blocks: >65k" }
+    lbl("rftb.sc.cnt", cnt_str, lx, py + 174.0f32, COL_OK)
+    lbl("rftb.sc.hint", "Shift: +/-10  Drag preview", lx, py + 186.0f32, COL_MUTED)
+
+    // Right: interactive 3D voxel preview well
+    draw_voxel_preview(th, mut cs, "rftb.sc.pv", marrow.rect(px + 214.0f32, py + 20.0f32, 118.0f32, 172.0f32), mx, my, btns, scroll)
+
+    if cs.card_from_builder {
+        if kit_vanilla.mc_button_sdk(th, "rftb.sc.back", "Back to Builder", true, marrow.rect(lx, py + 198.0f32, 110.0f32, 18.0f32)) {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+            b.push_byte(C2S_CARD_BACK_BUILDER)
+            let _ = send_c2s_bytes(b)
+        }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sc.cls", "Done", true, marrow.rect(px + pw - 74.0f32, py + 198.0f32, 66.0f32, 18.0f32)) {
+        client_close_screen(mut cs, true)
+        return
+    }
+    if dirty {
+        cs.card_data = cd.clone_data()
+        send_shape_card(cd)
+    }
+}
+
+priv fn draw_chamber_ctrl(mut cs: ClientState, vw: f32, vh: f32) needs { marrow.Ui, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 220.0f32; let ph: f32 = 124.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.cc.p", "Space Chamber Controller", marrow.rect(px, py, pw, ph))
+    let ch_s: str = if cs.ch_channel >= 0i32 { "Channel: ${cs.ch_channel}" } else { "Channel: unset" }
+    lbl("rftb.cc.ch", ch_s, px + 10.0f32, py + 24.0f32, COL_AQUA)
+    if cs.ch_valid {
+        let vol: u64 = box_volume(cs.ch_min, cs.ch_max)
+        lbl("rftb.cc.s", "Status: Valid (${vol} blocks)", px + 10.0f32, py + 40.0f32, COL_OK)
+        lbl("rftb.cc.mn", "Min: ${cs.ch_min.x}, ${cs.ch_min.y}, ${cs.ch_min.z}", px + 10.0f32, py + 56.0f32, COL_GRAY)
+        lbl("rftb.cc.mx", "Max: ${cs.ch_max.x}, ${cs.ch_max.y}, ${cs.ch_max.z}", px + 10.0f32, py + 70.0f32, COL_GRAY)
+    } else {
+        lbl("rftb.cc.s", "Status: Not formed yet", px + 10.0f32, py + 40.0f32, COL_WARN)
+        lbl("rftb.cc.h", "Place 7 Space Chamber corners", px + 10.0f32, py + 56.0f32, COL_MUTED)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.cc.mk", "Create Chamber", true, marrow.rect(px + 10.0f32, py + 94.0f32, 118.0f32, 20.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+        b.push_byte(C2S_CHAMBER_CREATE)
+        let _ = send_c2s_bytes(b)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.cc.cl", "Close", true, marrow.rect(px + 138.0f32, py + 94.0f32, 72.0f32, 20.0f32)) {
+        client_close_screen(mut cs, true)
+    }
+}
+
+priv fn draw_chamber_details(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, scroll: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 270.0f32; let ph: f32 = 216.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.cd.p", "Chamber Details (Ch ${cs.ch_channel})", marrow.rect(px, py, pw, ph))
+    let info: str = if cs.ch_valid {
+        "Dim ${cs.ch_dim}  (${cs.ch_min.x},${cs.ch_min.y},${cs.ch_min.z})..(${cs.ch_max.x},${cs.ch_max.y},${cs.ch_max.z})"
+    } else { "Chamber is not valid!" }
+    lbl("rftb.cd.i", info, px + 8.0f32, py + 20.0f32, COL_GRAY)
+
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "rftb.cd.w", marrow.rect(px + 8.0f32, py + 34.0f32, pw - 26.0f32, 150.0f32))
+    let row_h: f32 = 18.0f32
+    let ch_h: f32 = cs.ch_rows.len().to_f32() * row_h
+    cs.scroll_y -= scroll * 12.0f32
+    let max_s: f32 = if ch_h > inner.h { ch_h - inner.h } else { 0.0f32 }
+    if cs.scroll_y < 0.0f32 { cs.scroll_y = 0.0f32 }
+    if cs.scroll_y > max_s { cs.scroll_y = max_s }
+    cs.scroll_y = kit_vanilla.mc_scrollbar_sdk(th, "rftb.cd.sb", marrow.rect(px + pw - 16.0f32, py + 34.0f32, 8.0f32, 150.0f32), inner.h, ch_h, cs.scroll_y)
+
+    marrow.Ui.push_clip(inner)
+    if cs.ch_rows.is_empty() {
+        lbl_center("rftb.cd.e", "Chamber is empty", inner.x + inner.w * 0.5f32, inner.y + 68.0f32, COL_MUTED)
+    } else {
+        let i: u64 = 0u64
+        while i < cs.ch_rows.len() {
+            let ry: f32 = kit_vanilla.snap_px(inner.y + i.to_f32() * row_h - cs.scroll_y)
+            if ry + row_h >= inner.y && ry <= inner.y + inner.h {
+                if (i % 2u64) == 1u64 { fill_rect(marrow.rect(inner.x, ry, inner.w, row_h), 0x0000_0028u32) }
+                if cs.ch_rows[i].item_hash != 0u64 {
+                    let iv: marrow.ItemView = make_item_view(mut cat, cs.ch_rows[i].item_hash, 1u32, 0u32)
+                    marrow.Ui.item("rftb.cd.ic${i}", iv, marrow.rect(inner.x + 2.0f32, ry + 1.0f32, 16.0f32, 16.0f32))
+                }
+                let col: u32 = if cs.ch_rows[i].is_entity { COL_AQUA } else { COL_WHITE }
+                let rlbl: str = if cs.ch_rows[i].is_entity { cs.ch_rows[i].label.clone() } else { localized_item_title(cs.ch_rows[i].label) }
+                lbl("rftb.cd.n${i}", rlbl, inner.x + 20.0f32, ry + 5.0f32, col)
+                let rt: str = "x${cs.ch_rows[i].count}  ${cs.ch_rows[i].cost} FE"
+                let rw: f32 = marrow.Ui.measure_text(rt, 0u8, 1.0f32, 0u8)
+                lbl("rftb.cd.c${i}", rt, inner.x + inner.w - rw - 4.0f32, ry + 5.0f32, COL_OK)
+            }
+            i += 1u64
+        }
+    }
+    marrow.Ui.pop_clip()
+    if kit_vanilla.mc_button_sdk(th, "rftb.cd.cl", "Close", true, marrow.rect(px + pw - 74.0f32, py + 190.0f32, 66.0f32, 18.0f32)) {
+        client_close_screen(mut cs, true)
+    }
+}
+
+priv fn draw_shield(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 300.0f32; let ph: f32 = 236.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.sh.p", "Shield Projector T${cs.sh_tier}", marrow.rect(px, py, pw, ph))
+
+    let tip: str = draw_energy_bar(marrow.rect(px + 8.0f32, py + 20.0f32, 12.0f32, 124.0f32), cs.b_energy, cs.b_max_energy, cs.cfg.free_energy, mx, my)
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    // 3 slots: Camo, Shape, Shard
+    lbl("rftb.sh.l0", "Camo", px + 24.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.sh.s0", 0u8, slot_at(cs, 0u64), px + 24.0f32, py + 30.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.sh.l1", "Card", px + 52.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.sh.s1", 1u8, slot_at(cs, 1u64), px + 52.0f32, py + 30.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.sh.l2", "Shard", px + 80.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.sh.s2", 2u8, slot_at(cs, 2u64), px + 80.0f32, py + 30.0f32, mx, my, mut hh, mut hm)
+
+    // Controls
+    let comp_lbl: str = if cs.sh_composed { "Decompose" } else { "Compose" }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.cmp", comp_lbl, true, marrow.rect(px + 24.0f32, py + 52.0f32, 68.0f32, 18.0f32)) {
+        send_shield_set(0u8, 1u32)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.rs", rs_label(cs.b_rs), true, marrow.rect(px + 96.0f32, py + 52.0f32, 46.0f32, 18.0f32)) {
+        send_shield_set(6u8, rs_next(cs.b_rs).to_u32())
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.rm", shrm_label(cs.sh_render), true, marrow.rect(px + 24.0f32, py + 73.0f32, 56.0f32, 17.0f32)) {
+        send_shield_set(1u8, ((shrm_to_u8(cs.sh_render) + 1u8) % 5u8).to_u32())
+    }
+    let tx_lbl: str = if cs.sh_tex == .Shield { "Tex:Hex" } else { "Tex:Rain" }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.tx", tx_lbl, true, marrow.rect(px + 83.0f32, py + 73.0f32, 59.0f32, 17.0f32)) {
+        send_shield_set(2u8, ((shtex_to_u8(cs.sh_tex) + 1u8) % 2u8).to_u32())
+    }
+    let dm_lbl: str = if cs.sh_dmg == .Generic { "Dmg:Gen" } else { "Dmg:Ply" }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.dm", dm_lbl, true, marrow.rect(px + 24.0f32, py + 93.0f32, 56.0f32, 17.0f32)) {
+        send_shield_set(3u8, ((dmg_to_u8(cs.sh_dmg) + 1u8) % 2u8).to_u32())
+    }
+    if draw_toggle_btn(th, "rftb.sh.lt", "Dark", cs.sh_light, marrow.rect(px + 83.0f32, py + 93.0f32, 59.0f32, 17.0f32)) {
+        send_shield_set(4u8, if cs.sh_light { 0u32 } else { 1u32 })
+    }
+
+    // Hex RGB color + swatch
+    fill_rect(marrow.rect(px + 24.0f32, py + 113.0f32, 16.0f32, 16.0f32), (cs.sh_color << 8u32) | 0xFFu32)
+    frame_1px(marrow.rect(px + 24.0f32, py + 113.0f32, 16.0f32, 16.0f32), COL_OUTLINE)
+    let cir: marrow.InputResult = marrow.Ui.text_edit("rftb.sh.col", cs.sh_color_text, "96FFC8", 7u32, marrow.rect(px + 43.0f32, py + 113.0f32, 58.0f32, 16.0f32), 0u8)
+    if cir.focused { cs.text_focused = true }
+    if cir.changed {
+        cs.sh_color_text = cir.value
+        if parse_hex6(cs.sh_color_text) is .Some(rgb) { send_shield_set(5u8, rgb) }
+    }
+    lbl("rftb.sh.cnt", "${cs.sh_block_count}/${cs.sh_max_blocks}", px + 24.0f32, py + 134.0f32, if cs.sh_active { COL_OK } else { COL_GRAY })
+    lbl("rftb.sh.rf", "${cs.sh_rf_tick} FE/t", px + 92.0f32, py + 134.0f32, COL_AQUA)
+
+    // Right: ordered filter list + Add/Del/Up/Down
+    let fx: f32 = px + 148.0f32; let fw: f32 = 144.0f32
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "rftb.sh.fw", marrow.rect(fx, py + 20.0f32, fw, 72.0f32))
+    let lmb_click: bool = (btns & 1u32) != 0u32 && (cs.prev_mouse_btns & 1u32) == 0u32
+    marrow.Ui.push_clip(inner)
+    if cs.sh_filters.is_empty() {
+        lbl_center("rftb.sh.fe", "No filters (all pass)", inner.x + inner.w * 0.5f32, inner.y + 30.0f32, COL_MUTED)
+    } else {
+        let i: u64 = 0u64
+        while i < cs.sh_filters.len() && i < 6u64 {
+            let ry: f32 = inner.y + i.to_f32() * 12.0f32
+            let rr: marrow.Rect = marrow.rect(inner.x, ry, inner.w, 12.0f32)
+            if cs.sh_sel_filter == i.to_i32() { fill_rect(rr, COL_ROW_SEL) }
+            else if pt_in(mx, my, rr) { fill_rect(rr, COL_ROW_HOV) }
+            if lmb_click && pt_in(mx, my, rr) { cs.sh_sel_filter = i.to_i32() }
+            let who: str = if cs.sh_filters[i].kind == .Player && !cs.sh_filters[i].player_name.is_empty() {
+                "P:${cs.sh_filters[i].player_name}"
+            } else { sfk_label(cs.sh_filters[i].kind) }
+            lbl("rftb.sh.fr${i}", "${who} -> ${sact_label(cs.sh_filters[i].action)}", inner.x + 3.0f32, ry + 2.0f32, COL_WHITE)
+            i += 1u64
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.nk", sfk_label(cs.sh_new_kind), true, marrow.rect(fx, py + 95.0f32, 54.0f32, 16.0f32)) {
+        if sfk_from_u8((sfk_to_u8(cs.sh_new_kind) + 1u8) % 5u8) is .Some(nk) { cs.sh_new_kind = nk }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.na", sact_label(cs.sh_new_action), true, marrow.rect(fx + 56.0f32, py + 95.0f32, 52.0f32, 16.0f32)) {
+        cs.sh_new_action = (cs.sh_new_action + 1u8) % 4u8
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.add", "Add", true, marrow.rect(fx + 110.0f32, py + 95.0f32, 34.0f32, 16.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b.push_byte(C2S_SHIELD_FILTER); b.push_byte(0u8); b.push_byte(0u8)
+        b.push_byte(sfk_to_u8(cs.sh_new_kind)); b.push_byte(cs.sh_new_action)
+        w_str(mut b, cs.sh_new_player, MAX_NAME_BYTES)
+        let _ = send_c2s_bytes(b)
+    }
+    let pir: marrow.InputResult = marrow.Ui.text_edit("rftb.sh.np", cs.sh_new_player, "player", 24u32, marrow.rect(fx, py + 113.0f32, 76.0f32, 16.0f32), 0u8)
+    if pir.focused { cs.text_focused = true }
+    if pir.changed { cs.sh_new_player = pir.value }
+    let has_sel: bool = cs.sh_sel_filter >= 0i32 && cs.sh_sel_filter.to_u64() < cs.sh_filters.len()
+    let si: u8 = if has_sel { cs.sh_sel_filter.to_u8() } else { 0u8 }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.up", "^", has_sel, marrow.rect(fx + 79.0f32, py + 113.0f32, 18.0f32, 16.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+        b.push_byte(C2S_SHIELD_FILTER); b.push_byte(2u8); b.push_byte(si); b.push_byte(0u8); b.push_byte(0u8); w_str(mut b, "", 0u64)
+        let _ = send_c2s_bytes(b)
+        if cs.sh_sel_filter > 0i32 { cs.sh_sel_filter -= 1i32 }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.dn", "v", has_sel, marrow.rect(fx + 99.0f32, py + 113.0f32, 18.0f32, 16.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+        b.push_byte(C2S_SHIELD_FILTER); b.push_byte(3u8); b.push_byte(si); b.push_byte(0u8); b.push_byte(0u8); w_str(mut b, "", 0u64)
+        let _ = send_c2s_bytes(b)
+        cs.sh_sel_filter += 1i32
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sh.dl", "Del", has_sel, marrow.rect(fx + 119.0f32, py + 113.0f32, 25.0f32, 16.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+        b.push_byte(C2S_SHIELD_FILTER); b.push_byte(1u8); b.push_byte(si); b.push_byte(0u8); b.push_byte(0u8); w_str(mut b, "", 0u64)
+        let _ = send_c2s_bytes(b)
+        cs.sh_sel_filter = -1i32
+    }
+    if !cs.b_error.is_empty() {
+        lbl("rftb.sh.st", cs.b_error, fx, py + 134.0f32, COL_WARN)
+    }
+
+    draw_player_inv(th, mut cat, "rftb.sh", px + 69.0f32, py + 150.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, tip, hh, hm)
+}
+
+priv fn draw_scanner(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32, shift: bool) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 300.0f32; let ph: f32 = 220.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.sn.p", "Scanner", marrow.rect(px, py, pw, ph))
+    let tip: str = draw_energy_bar(marrow.rect(px + 8.0f32, py + 20.0f32, 12.0f32, 108.0f32), cs.b_energy, cs.b_max_energy, cs.cfg.free_energy, mx, my)
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    lbl("rftb.sn.l0", "In", px + 26.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.sn.s0", 0u8, slot_at(cs, 0u64), px + 24.0f32, py + 30.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.sn.l1", "Out", px + 46.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.sn.s1", 1u8, slot_at(cs, 1u64), px + 46.0f32, py + 30.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.sn.l2", "Flt", px + 68.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.sn.s2", 2u8, slot_at(cs, 2u64), px + 68.0f32, py + 30.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.sn.l3", "Mod", px + 90.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.sn.s3", 3u8, slot_at(cs, 3u64), px + 90.0f32, py + 30.0f32, mx, my, mut hh, mut hm)
+
+    let step: i32 = if shift { 5i32 } else { 1i32 }
+    let (ox, c1) = draw_stepper(th, "rftb.sn.ox", "X", cs.sc_offset.x, -256i32, 256i32, step, px + 24.0f32, py + 54.0f32, 86.0f32)
+    let (oy, c2) = draw_stepper(th, "rftb.sn.oy", "Y", cs.sc_offset.y, -256i32, 256i32, step, px + 24.0f32, py + 72.0f32, 86.0f32)
+    let (oz, c3) = draw_stepper(th, "rftb.sn.oz", "Z", cs.sc_offset.z, -256i32, 256i32, step, px + 24.0f32, py + 90.0f32, 86.0f32)
+    if c1 || c2 || c3 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        b.push_byte(C2S_SCANNER_ACT); b.push_byte(1u8); w_pos3(mut b, pos3(ox, oy, oz))
+        let _ = send_c2s_bytes(b)
+    }
+    let scan_lbl: str = if cs.sc_progress >= 0i32 { "${cs.sc_progress}%" } else { "Scan" }
+    if kit_vanilla.mc_button_sdk(th, "rftb.sn.go", scan_lbl, cs.sc_progress < 0i32, marrow.rect(px + 24.0f32, py + 110.0f32, 54.0f32, 18.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        b.push_byte(C2S_SCANNER_ACT); b.push_byte(0u8); w_pos3(mut b, pos3(0i32, 0i32, 0i32))
+        let _ = send_c2s_bytes(b)
+    }
+    lbl("rftb.sn.dm", "${cs.sc_dim.x}x${cs.sc_dim.y}x${cs.sc_dim.z}", px + 82.0f32, py + 115.0f32, COL_AQUA)
+    lbl("rftb.sn.st", if cs.b_error.is_empty() { "ID: ${cs.sc_scan_id}" } else { cs.b_error.clone() }, px + 116.0f32, py + 20.0f32, COL_OK)
+
+    draw_voxel_preview(th, mut cs, "rftb.sn.pv", marrow.rect(px + 124.0f32, py + 32.0f32, 168.0f32, 96.0f32), mx, my, btns, scroll)
+    draw_player_inv(th, mut cat, "rftb.sn", px + 69.0f32, py + 134.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, tip, hh, hm)
+}
+
+priv fn draw_composer(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 340.0f32; let ph: f32 = 248.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.cp.p", "Composer", marrow.rect(px, py, pw, ph))
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    // Left: 9 child rows (card slot, ghost slot, op, flip, rot)
+    let i: u64 = 0u64
+    while i < COMPOSER_SLOTS {
+        let ry: f32 = py + 20.0f32 + i.to_f32() * 19.0f32
+        draw_machine_slot(th, mut cat, "rftb.cp.c${i}", (i + 1u64).to_u8(), slot_at(cs, i + 1u64), px + 8.0f32, ry, mx, my, mut hh, mut hm)
+        let gsn: SlotSnap = SlotSnap { item_hash: cs.cp_ghosts[i], count: if cs.cp_ghosts[i] != 0u64 { 1u32 } else { 0u32 }, meta_id: 0u32 }
+        draw_machine_slot(th, mut cat, "rftb.cp.g${i}", (i + 10u64).to_u8(), gsn, px + 28.0f32, ry, mx, my, mut hh, mut hm)
+        let m: ShapeModifier = cs.cp_mods[i]
+        let opl: str = match m.op { .Union => "+", .Subtract => "-", .Intersect => "^" }
+        let rtl: str = match m.rot { .None => "-", .X => "X", .Y => "Y", .Z => "Z" }
+        let mchg: bool = false
+        if kit_vanilla.mc_button_sdk(th, "rftb.cp.o${i}", opl, true, marrow.rect(px + 49.0f32, ry + 1.0f32, 18.0f32, 16.0f32)) {
+            if op_from_u8((op_to_u8(m.op) + 1u8) % 3u8) is .Some(no) { m.op = no; mchg = true }
+        }
+        if kit_vanilla.mc_button_sdk(th, "rftb.cp.f${i}", if m.flip_y { "FY" } else { "--" }, true, marrow.rect(px + 69.0f32, ry + 1.0f32, 22.0f32, 16.0f32)) {
+            m.flip_y = !m.flip_y; mchg = true
+        }
+        if kit_vanilla.mc_button_sdk(th, "rftb.cp.r${i}", rtl, true, marrow.rect(px + 93.0f32, ry + 1.0f32, 18.0f32, 16.0f32)) {
+            if srot_from_u8((srot_to_u8(m.rot) + 1u8) % 4u8) is .Some(nr) { m.rot = nr; mchg = true }
+        }
+        if mchg {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+            b.push_byte(C2S_COMPOSER_MOD); b.push_byte(i.to_u8())
+            b.push_byte(op_to_u8(m.op)); w_bool(mut b, m.flip_y); b.push_byte(srot_to_u8(m.rot))
+            let _ = send_c2s_bytes(b)
+        }
+        i += 1u64
+    }
+    lbl("rftb.cp.ol", "Out:", px + 8.0f32, py + 200.0f32, COL_AQUA)
+    draw_machine_slot(th, mut cat, "rftb.cp.out", 0u8, slot_at(cs, 0u64), px + 34.0f32, py + 196.0f32, mx, my, mut hh, mut hm)
+
+    // Right: preview well + player inventory
+    draw_voxel_preview(th, mut cs, "rftb.cp.pv", marrow.rect(px + 124.0f32, py + 20.0f32, 206.0f32, 136.0f32), mx, my, btns, scroll)
+    draw_player_inv(th, mut cat, "rftb.cp", px + 146.0f32, py + 164.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, "", hh, hm)
+}
+
+priv fn send_proj_set(cs: ClientState) needs { marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    b.push_byte(C2S_PROJECTOR_SET)
+    b.push_byte(rs_to_u8(cs.b_rs))
+    w_i32(mut b, cs.pr_scale); w_i32(mut b, cs.pr_offset); w_i32(mut b, cs.pr_angle)
+    b.push_byte(cs.pr_flags)
+    let _ = send_c2s_bytes(b)
+}
+
+priv fn draw_projector(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 300.0f32; let ph: f32 = 224.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.pr.p", "Projector", marrow.rect(px, py, pw, ph))
+    let tip: str = draw_energy_bar(marrow.rect(px + 8.0f32, py + 20.0f32, 12.0f32, 112.0f32), cs.b_energy, cs.b_max_energy, cs.cfg.free_energy, mx, my)
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    draw_machine_slot(th, mut cat, "rftb.pr.s0", 0u8, slot_at(cs, 0u64), px + 24.0f32, py + 20.0f32, mx, my, mut hh, mut hm)
+    if kit_vanilla.mc_button_sdk(th, "rftb.pr.t0", "Main", cs.pr_tab != 0u8, marrow.rect(px + 46.0f32, py + 20.0f32, 42.0f32, 18.0f32)) { cs.pr_tab = 0u8 }
+    if kit_vanilla.mc_button_sdk(th, "rftb.pr.t1", "RS Ops", cs.pr_tab != 1u8, marrow.rect(px + 90.0f32, py + 20.0f32, 48.0f32, 18.0f32)) { cs.pr_tab = 1u8 }
+    if kit_vanilla.mc_button_sdk(th, "rftb.pr.rs", rs_label(cs.b_rs), true, marrow.rect(px + 140.0f32, py + 20.0f32, 44.0f32, 18.0f32)) {
+        if rs_from_u8(rs_next(cs.b_rs)) is .Some(nr) { cs.b_rs = nr; send_proj_set(cs) }
+    }
+
+    if cs.pr_tab == 0u8 {
+        let chg: bool = false
+        let ns: i32 = kit_vanilla.mc_slider_sdk(th, "rftb.pr.sc", "Scale: ${cs.pr_scale}%", cs.pr_scale.to_f32(), 1.0f32, 100.0f32, 1.0f32, marrow.rect(px + 24.0f32, py + 42.0f32, 140.0f32, 16.0f32)).to_i32()
+        let no: i32 = kit_vanilla.mc_slider_sdk(th, "rftb.pr.of", "Offset: ${cs.pr_offset}", cs.pr_offset.to_f32(), 0.0f32, 300.0f32, 5.0f32, marrow.rect(px + 24.0f32, py + 60.0f32, 140.0f32, 16.0f32)).to_i32()
+        let na: i32 = kit_vanilla.mc_slider_sdk(th, "rftb.pr.an", "Angle: ${cs.pr_angle}", cs.pr_angle.to_f32(), 0.0f32, 359.0f32, 5.0f32, marrow.rect(px + 24.0f32, py + 78.0f32, 140.0f32, 16.0f32)).to_i32()
+        if ns != cs.pr_scale || no != cs.pr_offset || na != cs.pr_angle {
+            cs.pr_scale = ns; cs.pr_offset = no; cs.pr_angle = na; chg = true
+        }
+        if draw_toggle_btn(th, "rftb.pr.au", "Rot", (cs.pr_flags & 1u8) != 0u8, marrow.rect(px + 24.0f32, py + 97.0f32, 45.0f32, 16.0f32)) { cs.pr_flags = cs.pr_flags ^ 1u8; chg = true }
+        if draw_toggle_btn(th, "rftb.pr.sl", "Scn", (cs.pr_flags & 2u8) != 0u8, marrow.rect(px + 71.0f32, py + 97.0f32, 45.0f32, 16.0f32)) { cs.pr_flags = cs.pr_flags ^ 2u8; chg = true }
+        if draw_toggle_btn(th, "rftb.pr.gr", "Gry", (cs.pr_flags & 8u8) != 0u8, marrow.rect(px + 118.0f32, py + 97.0f32, 46.0f32, 16.0f32)) { cs.pr_flags = cs.pr_flags ^ 8u8; chg = true }
+        if draw_toggle_btn(th, "rftb.pr.sd", "Snd", (cs.pr_flags & 4u8) != 0u8, marrow.rect(px + 24.0f32, py + 115.0f32, 68.0f32, 16.0f32)) { cs.pr_flags = cs.pr_flags ^ 4u8; chg = true }
+        if draw_toggle_btn(th, "rftb.pr.md", "3D", (cs.pr_flags & 16u8) != 0u8, marrow.rect(px + 96.0f32, py + 115.0f32, 68.0f32, 16.0f32)) { cs.pr_flags = cs.pr_flags ^ 16u8; chg = true }
+        if chg { send_proj_set(cs) }
+        draw_voxel_preview(th, mut cs, "rftb.pr.pv", marrow.rect(px + 170.0f32, py + 42.0f32, 122.0f32, 90.0f32), mx, my, btns, scroll)
+    } else {
+        let snames: [str; 4] = ["N", "S", "W", "E"]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let ry: f32 = py + 46.0f32 + i.to_f32() * 21.0f32
+            let so: ProjectorSideOp = cs.pr_ops[i]
+            let chg: bool = false
+            lbl("rftb.pr.sl${i}", snames[i], px + 26.0f32, ry + 4.0f32, COL_AQUA)
+            if kit_vanilla.mc_button_sdk(th, "rftb.pr.on${i}", "On:${pop_label(so.op_on)}", true, marrow.rect(px + 40.0f32, ry, 52.0f32, 17.0f32)) {
+                if pop_from_u8((pop_to_u8(so.op_on) + 1u8) % 9u8) is .Some(no) { so.op_on = no; chg = true }
+            }
+            let (von, c1) = draw_stepper(th, "rftb.pr.vn${i}", "", so.val_on, 0i32, 360i32, 10i32, px + 90.0f32, ry, 68.0f32)
+            if c1 { so.val_on = von; chg = true }
+            if kit_vanilla.mc_button_sdk(th, "rftb.pr.of${i}", "Off:${pop_label(so.op_off)}", true, marrow.rect(px + 164.0f32, ry, 56.0f32, 17.0f32)) {
+                if pop_from_u8((pop_to_u8(so.op_off) + 1u8) % 9u8) is .Some(no) { so.op_off = no; chg = true }
+            }
+            let (vof, c2) = draw_stepper(th, "rftb.pr.vf${i}", "", so.val_off, 0i32, 360i32, 10i32, px + 218.0f32, ry, 68.0f32)
+            if c2 { so.val_off = vof; chg = true }
+            if chg {
+                cs.pr_ops[i] = so
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+                b.push_byte(C2S_PROJECTOR_OP); b.push_byte(i.to_u8())
+                b.push_byte(pop_to_u8(so.op_on)); w_i32(mut b, so.val_on)
+                b.push_byte(pop_to_u8(so.op_off)); w_i32(mut b, so.val_off)
+                let _ = send_c2s_bytes(b)
+            }
+            i += 1u64
+        }
+    }
+
+    draw_player_inv(th, mut cat, "rftb.pr", px + 69.0f32, py + 138.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, tip, hh, hm)
+}
+
+priv fn draw_mover(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 196.0f32; let ph: f32 = 172.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.mv.p", "Mover", marrow.rect(px, py, pw, ph))
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    draw_machine_slot(th, mut cat, "rftb.mv.s0", 0u8, slot_at(cs, 0u64), px + 16.0f32, py + 26.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.mv.ln", "Station name:", px + 42.0f32, py + 22.0f32, COL_GRAY)
+    let ir: marrow.InputResult = marrow.Ui.text_edit("rftb.mv.nm", cs.mv_name, "Station A", 32u32, marrow.rect(px + 42.0f32, py + 34.0f32, 138.0f32, 16.0f32), 0u8)
+    if ir.focused { cs.text_focused = true }
+    if ir.changed {
+        cs.mv_name = ir.value
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        b.push_byte(C2S_MOVER_NAME); w_str(mut b, cs.mv_name, MAX_NAME_BYTES)
+        let _ = send_c2s_bytes(b)
+    }
+    lbl("rftb.mv.cn", "Links: ${cs.mv_conns}   ${if cs.mv_moving { "Moving" } else { "Parked" }}", px + 16.0f32, py + 60.0f32, COL_AQUA)
+    draw_player_inv(th, mut cat, "rftb.mv", px + 17.0f32, py + 84.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, "", hh, hm)
+}
+
+priv fn draw_mover_ctrl(mut cs: ClientState, vw: f32, vh: f32, mx: f32, my: f32, btns: u32) needs { marrow.Ui, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 276.0f32; let ph: f32 = 200.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.mc.p", "Mover Controller", marrow.rect(px, py, pw, ph))
+    let tip: str = draw_energy_bar(marrow.rect(px + 8.0f32, py + 20.0f32, 12.0f32, 168.0f32), cs.b_energy, cs.b_max_energy, cs.cfg.free_energy, mx, my)
+
+    if kit_vanilla.mc_button_sdk(th, "rftb.mc.sc", "Scan", true, marrow.rect(px + 26.0f32, py + 20.0f32, 56.0f32, 18.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        b.push_byte(C2S_MOVER_CTRL_ACT); b.push_byte(0u8)
+        w_pos3(mut b, pos3(0i32,0i32,0i32)); w_pos3(mut b, pos3(0i32,0i32,0i32)); w_str(mut b, "", 0u64)
+        let _ = send_c2s_bytes(b)
+    }
+    let has_sel: bool = cs.mv_sel_node >= 0i32 && cs.mv_sel_node.to_u64() < cs.mv_nodes.len()
+    if kit_vanilla.mc_button_sdk(th, "rftb.mc.mv", "Move Here", has_sel, marrow.rect(px + 86.0f32, py + 20.0f32, 74.0f32, 18.0f32)) {
+        let np: Pos3 = cs.mv_nodes[cs.mv_sel_node.to_u64()].pos
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b.push_byte(C2S_MOVER_CTRL_ACT); b.push_byte(1u8)
+        w_pos3(mut b, np); w_pos3(mut b, pos3(0i32,0i32,0i32)); w_str(mut b, cs.mv_sel_vehicle, MAX_NAME_BYTES)
+        let _ = send_c2s_bytes(b)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.mc.cl", "Close", true, marrow.rect(px + pw - 60.0f32, py + 20.0f32, 52.0f32, 18.0f32)) {
+        client_close_screen(mut cs, true); return
+    }
+
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "rftb.mc.w", marrow.rect(px + 26.0f32, py + 44.0f32, pw - 34.0f32, 102.0f32))
+    let lmb_click: bool = (btns & 1u32) != 0u32 && (cs.prev_mouse_btns & 1u32) == 0u32
+    marrow.Ui.push_clip(inner)
+    if cs.mv_nodes.is_empty() {
+        lbl_center("rftb.mc.e", "Press Scan (place next to a Mover)", inner.x + inner.w * 0.5f32, inner.y + 44.0f32, COL_MUTED)
+    } else {
+        let i: u64 = 0u64
+        while i < cs.mv_nodes.len() && i < 7u64 {
+            let ry: f32 = inner.y + i.to_f32() * 14.0f32
+            let rr: marrow.Rect = marrow.rect(inner.x, ry, inner.w, 14.0f32)
+            if cs.mv_sel_node == i.to_i32() { fill_rect(rr, COL_ROW_SEL) }
+            else if pt_in(mx, my, rr) { fill_rect(rr, COL_ROW_HOV) }
+            if lmb_click && pt_in(mx, my, rr) {
+                cs.mv_sel_node = i.to_i32()
+                if !cs.mv_nodes[i].vehicle.is_empty() { cs.mv_sel_vehicle = cs.mv_nodes[i].vehicle.clone() }
+            }
+            let tag: str = if !cs.mv_nodes[i].vehicle.is_empty() { " [${cs.mv_nodes[i].vehicle}]" } else { "" }
+            lbl("rftb.mc.r${i}", "${cs.mv_nodes[i].name}${tag}", inner.x + 4.0f32, ry + 3.0f32, if tag.is_empty() { COL_WHITE } else { COL_OK })
+            i += 1u64
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    if has_sel {
+        let si: u64 = cs.mv_sel_node.to_u64()
+        let np: Pos3 = cs.mv_nodes[si].pos
+        let of: Pos3 = cs.mv_nodes[si].offset
+        let (ox, c1) = draw_stepper(th, "rftb.mc.ox", "X", of.x, -32i32, 32i32, 1i32, px + 26.0f32, py + 152.0f32, 78.0f32)
+        let (oy, c2) = draw_stepper(th, "rftb.mc.oy", "Y", of.y, -32i32, 32i32, 1i32, px + 108.0f32, py + 152.0f32, 78.0f32)
+        let (oz, c3) = draw_stepper(th, "rftb.mc.oz", "Z", of.z, -32i32, 32i32, 1i32, px + 190.0f32, py + 152.0f32, 78.0f32)
+        if c1 || c2 || c3 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+            b.push_byte(C2S_MOVER_CTRL_ACT); b.push_byte(2u8)
+            w_pos3(mut b, np); w_pos3(mut b, pos3(ox, oy, oz)); w_str(mut b, "", 0u64)
+            let _ = send_c2s_bytes(b)
+        }
+    }
+    lbl("rftb.mc.st", if cs.b_error.is_empty() { "Select vehicle then destination" } else { cs.b_error.clone() }, px + 26.0f32, py + 176.0f32, COL_GRAY)
+    let empty: [str; 0] = []
+    if !tip.is_empty() { kit_vanilla.mc_tooltip_sdk("rftb.mc.tip", tip, empty) }
+}
+
+priv fn draw_vehicle_builder(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 216.0f32; let ph: f32 = 180.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.vb.p", "Vehicle Builder", marrow.rect(px, py, pw, ph))
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    lbl("rftb.vb.l0", "Space", px + 14.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.vb.s0", 0u8, slot_at(cs, 0u64), px + 16.0f32, py + 31.0f32, mx, my, mut hh, mut hm)
+    lbl("rftb.vb.l1", "Veh", px + 48.0f32, py + 20.0f32, COL_GRAY)
+    draw_machine_slot(th, mut cat, "rftb.vb.s1", 1u8, slot_at(cs, 1u64), px + 48.0f32, py + 31.0f32, mx, my, mut hh, mut hm)
+
+    let ir: marrow.InputResult = marrow.Ui.text_edit("rftb.vb.nm", cs.mv_name, "Vehicle", 32u32, marrow.rect(px + 74.0f32, py + 31.0f32, 128.0f32, 16.0f32), 0u8)
+    if ir.focused { cs.text_focused = true }
+    if ir.changed {
+        cs.mv_name = ir.value
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        b.push_byte(C2S_VEHICLE_BUILDER_ACT); b.push_byte(0u8); b.push_byte(rot_to_u8(cs.b_rotate)); w_str(mut b, cs.mv_name, MAX_NAME_BYTES)
+        let _ = send_c2s_bytes(b)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.vb.rt", "Rot: ${rot_label(cs.b_rotate)}", true, marrow.rect(px + 16.0f32, py + 54.0f32, 64.0f32, 18.0f32)) {
+        let nr: u8 = (rot_to_u8(cs.b_rotate) + 1u8) % 4u8
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        b.push_byte(C2S_VEHICLE_BUILDER_ACT); b.push_byte(0u8); b.push_byte(nr); w_str(mut b, cs.mv_name, MAX_NAME_BYTES)
+        let _ = send_c2s_bytes(b)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.vb.cr", "Create", true, marrow.rect(px + 86.0f32, py + 54.0f32, 116.0f32, 18.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        b.push_byte(C2S_VEHICLE_BUILDER_ACT); b.push_byte(1u8); b.push_byte(rot_to_u8(cs.b_rotate)); w_str(mut b, cs.mv_name, MAX_NAME_BYTES)
+        let _ = send_c2s_bytes(b)
+    }
+    lbl("rftb.vb.st", if cs.b_error.is_empty() { "Max 16x16x16 chamber" } else { cs.b_error.clone() }, px + 16.0f32, py + 77.0f32, COL_OK)
+    draw_player_inv(th, mut cat, "rftb.vb", px + 27.0f32, py + 92.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, "", hh, hm)
+}
+
+priv fn draw_filter(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 200.0f32; let ph: f32 = 208.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.fl.p", "Filter Module", marrow.rect(px, py, pw, ph))
+    let hh: u64 = 0u64; let hm: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < FILTER_SLOTS {
+        let col: f32 = (i % 10u64).to_f32()
+        let row: f32 = (i / 10u64).to_f32()
+        let ih: u64 = if i < cs.fl_data.entries.len() { cs.fl_data.entries[i].item_hash } else { 0u64 }
+        let sn: SlotSnap = SlotSnap { item_hash: ih, count: if ih != 0u64 { 1u32 } else { 0u32 }, meta_id: 0u32 }
+        draw_machine_slot(th, mut cat, "rftb.fl.g${i}", i.to_u8(), sn, px + 10.0f32 + col * 18.0f32, py + 22.0f32 + row * 18.0f32, mx, my, mut hh, mut hm)
+        i += 1u64
+    }
+    let fl: u8 = (if cs.fl_data.blacklist { 1u8 } else { 0u8 })
+        | (if cs.fl_data.match_damage { 2u8 } else { 0u8 })
+        | (if cs.fl_data.match_components { 4u8 } else { 0u8 })
+        | (if cs.fl_data.match_mod { 8u8 } else { 0u8 })
+    let nfl: u8 = fl
+    if kit_vanilla.mc_button_sdk(th, "rftb.fl.bl", if cs.fl_data.blacklist { "Black" } else { "White" }, true, marrow.rect(px + 10.0f32, py + 82.0f32, 38.0f32, 16.0f32)) { nfl = fl ^ 1u8 }
+    if draw_toggle_btn(th, "rftb.fl.dm", "D", cs.fl_data.match_damage, marrow.rect(px + 50.0f32, py + 82.0f32, 34.0f32, 16.0f32)) { nfl = fl ^ 2u8 }
+    if draw_toggle_btn(th, "rftb.fl.cp", "C", cs.fl_data.match_components, marrow.rect(px + 86.0f32, py + 82.0f32, 34.0f32, 16.0f32)) { nfl = fl ^ 4u8 }
+    if draw_toggle_btn(th, "rftb.fl.md", "M", cs.fl_data.match_mod, marrow.rect(px + 122.0f32, py + 82.0f32, 34.0f32, 16.0f32)) { nfl = fl ^ 8u8 }
+    if nfl != fl {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+        b.push_byte(C2S_FILTER_ACT); b.push_byte(0u8); b.push_byte(nfl)
+        let _ = send_c2s_bytes(b)
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.fl.cl", "Clr", true, marrow.rect(px + 158.0f32, py + 82.0f32, 32.0f32, 16.0f32)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+        b.push_byte(C2S_FILTER_ACT); b.push_byte(1u8); b.push_byte(0u8)
+        let _ = send_c2s_bytes(b)
+    }
+    lbl("rftb.fl.h", "Click inv to add, ghost to clear", px + 10.0f32, py + 104.0f32, COL_MUTED)
+    draw_player_inv(th, mut cat, "rftb.fl", px + 19.0f32, py + 120.0f32, mx, my, mut hh, mut hm)
+    draw_cursor_and_tip(mut cat, cs, mx, my, "", hh, hm)
+}
+
+priv fn draw_vehicle_module(mut cs: ClientState, vw: f32, vh: f32) needs { marrow.Ui, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 220.0f32; let ph: f32 = 176.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let title: str = if cs.mv_mod_is_control { "Vehicle Control Module" } else { "Vehicle Status Module" }
+    kit_vanilla.container_panel_sdk(th, "rftb.vm.p", title, marrow.rect(px, py, pw, ph))
+    if cs.mv_nodes.is_empty() {
+        lbl_center("rftb.vm.e", "No scanned Mover nodes", px + pw * 0.5f32, py + 76.0f32, COL_MUTED)
+    } else {
+        let i: u64 = 0u64
+        while i < cs.mv_nodes.len() && i < 6u64 {
+            let ry: f32 = py + 24.0f32 + i.to_f32() * 20.0f32
+            let tag: str = if !cs.mv_nodes[i].vehicle.is_empty() { " [${cs.mv_nodes[i].vehicle}]" } else { "" }
+            let txt: str = "${cs.mv_nodes[i].name}${tag}"
+            if cs.mv_mod_is_control {
+                if kit_vanilla.mc_button_sdk(th, "rftb.vm.b${i}", txt, true, marrow.rect(px + 10.0f32, ry, pw - 20.0f32, 18.0f32)) {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+                    b.push_byte(C2S_VEH_MOD_MOVE); w_pos3(mut b, cs.mv_nodes[i].pos)
+                    let _ = send_c2s_bytes(b)
+                }
+            } else {
+                lbl("rftb.vm.l${i}", txt, px + 12.0f32, ry + 5.0f32, if tag.is_empty() { COL_GRAY } else { COL_OK })
+            }
+            i += 1u64
+        }
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.vm.cl", "Close", true, marrow.rect(px + pw - 74.0f32, py + 150.0f32, 64.0f32, 18.0f32)) {
+        client_close_screen(mut cs, true)
+    }
+}
+
+priv fn draw_config(mut cs: ClientState, vw: f32, vh: f32) needs { marrow.Ui, marrow.Net, marrow.Save } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let pw: f32 = 292.0f32; let ph: f32 = 208.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "rftb.cf.p", "RFTools Builder Config", marrow.rect(px, py, pw, ph))
+
+    let tabs: [str; 3] = ["General/Builder", "Shield", "Scan/Mover"]
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let tw: f32 = 90.0f32
+        if kit_vanilla.mc_button_sdk(th, "rftb.cf.t${ti}", tabs[ti], cs.cfg_tab != ti.to_u8(), marrow.rect(px + 8.0f32 + ti.to_f32() * 93.0f32, py + 20.0f32, tw, 18.0f32)) {
+            cs.cfg_tab = ti.to_u8()
+        }
+        ti += 1u64
+    }
+
+    let d: RftbConfig = cs.cfg_draft.clone_cfg()
+    let y0: f32 = py + 46.0f32
+    if cs.cfg_tab == 0u8 {
+        if draw_toggle_btn(th, "rftb.cf.fe", "Free Energy (0 FE)", d.free_energy, marrow.rect(px + 10.0f32, y0, 140.0f32, 18.0f32)) {
+            d.free_energy = !d.free_energy
+        }
+        if draw_toggle_btn(th, "rftb.cf.hud", "Builder HUD", d.show_progress_hud, marrow.rect(px + 156.0f32, y0, 126.0f32, 18.0f32)) {
+            d.show_progress_hud = !d.show_progress_hud
+        }
+        if draw_toggle_btn(th, "rftb.cf.cl", "Quarry Chunkload", d.quarry_chunkloads, marrow.rect(px + 10.0f32, y0 + 22.0f32, 140.0f32, 18.0f32)) {
+            d.quarry_chunkloads = !d.quarry_chunkloads
+        }
+        lbl("rftb.cf.l1", "RF/op:", px + 10.0f32, y0 + 50.0f32, COL_GRAY)
+        let (ro, _) = draw_stepper(th, "rftb.cf.ro", "", d.builder_rf_per_op, 0i32, 100000i32, 50i32, px + 80.0f32, y0 + 46.0f32, 110.0f32)
+        d.builder_rf_per_op = ro
+        lbl("rftb.cf.l2", "RF/quarry:", px + 10.0f32, y0 + 70.0f32, COL_GRAY)
+        let (rq, _) = draw_stepper(th, "rftb.cf.rq", "", d.builder_rf_per_quarry, 0i32, 100000i32, 50i32, px + 80.0f32, y0 + 66.0f32, 110.0f32)
+        d.builder_rf_per_quarry = rq
+        lbl("rftb.cf.l3", "RF/liquid:", px + 10.0f32, y0 + 90.0f32, COL_GRAY)
+        let (rl, _) = draw_stepper(th, "rftb.cf.rl", "", d.builder_rf_per_liquid, 0i32, 100000i32, 50i32, px + 80.0f32, y0 + 86.0f32, 110.0f32)
+        d.builder_rf_per_liquid = rl
+        lbl("rftb.cf.l4", "Base speed:", px + 10.0f32, y0 + 110.0f32, COL_GRAY)
+        let (qs, _) = draw_stepper(th, "rftb.cf.qs", "", d.quarry_base_speed, 1i32, 128i32, 2i32, px + 80.0f32, y0 + 106.0f32, 110.0f32)
+        d.quarry_base_speed = qs
+    } else if cs.cfg_tab == 1u8 {
+        if draw_toggle_btn(th, "rftb.cf.ai", "Allow Invisible", d.allow_invisible_shield, marrow.rect(px + 10.0f32, y0, 140.0f32, 18.0f32)) {
+            d.allow_invisible_shield = !d.allow_invisible_shield
+        }
+        lbl("rftb.cf.s1", "Base RF/t:", px + 10.0f32, y0 + 30.0f32, COL_GRAY)
+        let (sb, _) = draw_stepper(th, "rftb.cf.sb", "", d.shield_rf_base, 0i32, 10000i32, 2i32, px + 90.0f32, y0 + 26.0f32, 110.0f32)
+        d.shield_rf_base = sb
+        lbl("rftb.cf.s2", "Damage RF:", px + 10.0f32, y0 + 50.0f32, COL_GRAY)
+        let (sd, _) = draw_stepper(th, "rftb.cf.sd", "", d.shield_rf_damage, 0i32, 100000i32, 100i32, px + 90.0f32, y0 + 46.0f32, 110.0f32)
+        d.shield_rf_damage = sd
+    } else {
+        lbl("rftb.cf.m1", "Scanner RF/t:", px + 10.0f32, y0 + 8.0f32, COL_GRAY)
+        let (su, _) = draw_stepper(th, "rftb.cf.su", "", d.scanner_use_per_tick, 0i32, 100000i32, 100i32, px + 100.0f32, y0 + 4.0f32, 110.0f32)
+        d.scanner_use_per_tick = su
+        lbl("rftb.cf.m2", "Projector RF/t:", px + 10.0f32, y0 + 28.0f32, COL_GRAY)
+        let (pu, _) = draw_stepper(th, "rftb.cf.pu", "", d.projector_use_per_tick, 0i32, 100000i32, 100i32, px + 100.0f32, y0 + 24.0f32, 110.0f32)
+        d.projector_use_per_tick = pu
+        lbl("rftb.cf.m3", "Mover RF/move:", px + 10.0f32, y0 + 48.0f32, COL_GRAY)
+        let (mm, _) = draw_stepper(th, "rftb.cf.mm", "", d.mover_rf_per_move, 0i32, 100000i32, 100i32, px + 100.0f32, y0 + 44.0f32, 110.0f32)
+        d.mover_rf_per_move = mm
+    }
+    cs.cfg_draft = d.clone_cfg()
+
+    if kit_vanilla.mc_button_sdk(th, "rftb.cf.rst", "Defaults", true, marrow.rect(px + 10.0f32, py + 180.0f32, 72.0f32, 20.0f32)) {
+        cs.cfg_draft = RftbConfig.default()
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.cf.sav", "Save", true, marrow.rect(px + 132.0f32, py + 180.0f32, 72.0f32, 20.0f32)) {
+        cs.cfg = cs.cfg_draft.clone_cfg()
+        save_config(cs.cfg)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        b.push_byte(C2S_CONFIG_SYNC)
+        w_bool(mut b, cs.cfg.free_energy)
+        w_i32(mut b, cs.cfg.builder_rf_per_op)
+        w_i32(mut b, cs.cfg.builder_rf_per_quarry)
+        w_i32(mut b, cs.cfg.builder_rf_per_liquid)
+        w_i32(mut b, cs.cfg.quarry_base_speed)
+        w_i32(mut b, cs.cfg.shield_rf_base)
+        w_i32(mut b, cs.cfg.shield_rf_damage)
+        w_bool(mut b, cs.cfg.allow_invisible_shield)
+        w_i32(mut b, cs.cfg.scanner_use_per_tick)
+        w_i32(mut b, cs.cfg.projector_use_per_tick)
+        w_i32(mut b, cs.cfg.mover_rf_per_move)
+        w_bool(mut b, cs.cfg.quarry_chunkloads)
+        w_bool(mut b, cs.cfg.show_progress_hud)
+        let _ = send_c2s_bytes(b)
+        client_close_screen(mut cs, false)
+        return
+    }
+    if kit_vanilla.mc_button_sdk(th, "rftb.cf.can", "Cancel", true, marrow.rect(px + 210.0f32, py + 180.0f32, 72.0f32, 20.0f32)) {
+        client_close_screen(mut cs, false)
+    }
+}
+
+/// Renders the currently active RFTools Builder screen (if any).
+pub fn render_hud_gui(mut cs: ClientState, mut cat: BlockCatalog) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+    if cs.screen_id == SCREEN_NONE { return }
+    if marrow.Ui.is_screen_suspended() { return }
+    let (vw, vh) = marrow.Ui.viewport()
+    if vw <= 0.0f32 || vh <= 0.0f32 { return }
+    let (mx, my) = marrow.Input.mouse_pos()
+    let btns: u32 = marrow.Input.mouse_buttons()
+    let scroll: f32 = marrow.Input.scroll_delta()
+    let shift: bool = (marrow.Input.mods_mask() & 1u8) != 0u8
+
+    cs.text_focused = false
+    fill_rect(marrow.rect(0.0f32, 0.0f32, vw, vh), COL_BACKDROP)
+
+    let sid: u16 = cs.screen_id
+    if sid == SCREEN_BUILDER { draw_builder(mut cs, mut cat, vw, vh, mx, my) }
+    else if sid == SCREEN_SHAPE_CARD { draw_shape_card(mut cs, vw, vh, mx, my, btns, scroll, shift) }
+    else if sid == SCREEN_CHAMBER_CTRL { draw_chamber_ctrl(mut cs, vw, vh) }
+    else if sid == SCREEN_CHAMBER_DETAILS { draw_chamber_details(mut cs, mut cat, vw, vh, scroll) }
+    else if sid == SCREEN_SHIELD { draw_shield(mut cs, mut cat, vw, vh, mx, my, btns) }
+    else if sid == SCREEN_SCANNER { draw_scanner(mut cs, mut cat, vw, vh, mx, my, btns, scroll, shift) }
+    else if sid == SCREEN_COMPOSER { draw_composer(mut cs, mut cat, vw, vh, mx, my, btns, scroll) }
+    else if sid == SCREEN_PROJECTOR { draw_projector(mut cs, mut cat, vw, vh, mx, my, btns, scroll) }
+    else if sid == SCREEN_MOVER { draw_mover(mut cs, mut cat, vw, vh, mx, my) }
+    else if sid == SCREEN_MOVER_CTRL { draw_mover_ctrl(mut cs, vw, vh, mx, my, btns) }
+    else if sid == SCREEN_VEHICLE_BUILDER { draw_vehicle_builder(mut cs, mut cat, vw, vh, mx, my) }
+    else if sid == SCREEN_FILTER { draw_filter(mut cs, mut cat, vw, vh, mx, my) }
+    else if sid == SCREEN_VEHICLE_MODULE { draw_vehicle_module(mut cs, vw, vh) }
+    else if sid == SCREEN_CONFIG { draw_config(mut cs, vw, vh) }
+
+    cs.prev_mouse_btns = btns
+    cs.prev_mx = mx
+    cs.prev_my = my
+}
+
+/// Builds localized tooltip `(text, rgba)` lines for RFTools Builder blocks and items.
+pub fn build_rftb_tooltip(item_hash: u64, meta_id: u32, cfg: RftbConfig, shift: bool) -> Vec<(str, u32)> needs { marrow.Assets, marrow.WorldRead } {
+    let out: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    let ct: CardType = card_type_of(item_hash)
+    if ct == .Space {
+        let cd: ShapeCardData = read_shape_card_live(meta_id)
+        let ch_s: str = if cd.channel >= 0i32 { "Channel: ${cd.channel}" } else { "Channel is not set!" }
+        out.push((ch_s, if cd.channel >= 0i32 { COL_OK } else { COL_WARN }))
+        if shift {
+            out.push((loc_or("message.rftoolsbuilder.space_chamber_card.header", "Link with a Space Chamber Controller"), COL_WHITE))
+            out.push(("Base cost: ${card_base_rf(cfg, ct)} FE/block", COL_AQUA))
+        } else {
+            out.push((loc_or("message.rftoolsbuilder.shiftmessage", "<Press Shift>"), COL_MUTED))
+        }
+        return out
+    }
+    if card_is_shape(ct) {
+        let cd: ShapeCardData = read_shape_card_live(meta_id)
+        let mode_s: str = if cd.solid { "Solid" } else { "Hollow" }
+        out.push(("Shape: ${shape_label(cd.shape)} (${mode_s})", COL_AQUA))
+        out.push(("Dim: ${cd.dim.x}x${cd.dim.y}x${cd.dim.z}  Off: ${cd.offset.x},${cd.offset.y},${cd.offset.z}", COL_GRAY))
+        if cd.shape == .Scan && cd.scan_id > 0i32 { out.push(("Scan ID: ${cd.scan_id}", COL_OK)) }
+        if cd.shape == .Composition { out.push(("Children: ${cd.children.len()}", COL_OK)) }
+        if shift {
+            out.push(("Base cost: ${card_base_rf(cfg, ct)} FE/block", COL_OK))
+            out.push(("Sneak-RMB Builder to mark 2 corners", COL_GOLD))
+        } else {
+            out.push((loc_or("message.rftoolsbuilder.shiftmessage", "<Press Shift>"), COL_MUTED))
+        }
+        return out
+    }
+    if item_hash == rftb_hash(ITM_VEHICLE_CARD) {
+        let vd: VehicleData = read_vehicle_live(meta_id)
+        if !vd.name.is_empty() { out.push(("Name: ${vd.name}", COL_AQUA)) }
+        out.push(("Contents: ${vd.blocks.len()} blocks", COL_GRAY))
+        return out
+    }
+    if item_hash == rftb_hash(ITM_VEHICLE_CONTROL_MODULE) || item_hash == rftb_hash(ITM_VEHICLE_STATUS_MODULE) {
+        let md: VehicleModuleData = read_vehicle_module_live(meta_id)
+        if md.bound {
+            out.push(("Bound: ${md.target.x}, ${md.target.y}, ${md.target.z} (dim ${md.target.dim})", COL_OK))
+        } else {
+            out.push(("Right-click a Mover or Controller to bind", COL_WARN))
+        }
+        return out
+    }
+    if item_hash == rftb_hash(ITM_FILTER_MODULE) {
+        let fd: FilterData = read_filter_live(meta_id)
+        out.push((if fd.blacklist { "Mode: Blacklist" } else { "Mode: Whitelist" }, COL_AQUA))
+        if shift {
+            out.push((loc_or("message.rftoolsbuilder.filter_module.header", "Filter for Builder and Scanner"), COL_GRAY))
+        }
+        return out
+    }
+    if item_hash == rftb_hash(ITM_SMART_WRENCH) {
+        let wd: WrenchData = read_wrench_live(meta_id)
+        out.push((if wd.select_mode { "Mode: Select" } else { "Mode: Wrench" }, COL_AQUA))
+        if wd.has_selected {
+            out.push(("Selected: ${wd.selected.x}, ${wd.selected.y}, ${wd.selected.z}", COL_OK))
+        }
+        if shift {
+            out.push(("Sneak-RMB air: toggle mode", COL_GOLD))
+            out.push(("Sneak-RMB machine: dismantle", COL_GOLD))
+        }
+        return out
+    }
+    let en: i64 = read_energy_live(meta_id)
+    if en > 0i64 { out.push(("Energy: ${en} FE", COL_OK)) }
+    if machine_kind_of(item_hash) is .Some(mk) {
+        if mk is .Shield { tier } {
+            let (mb, _mr, _rt, _df, _cf) = shield_tier_stats(cfg, tier)
+            out.push(("Supported blocks: ${mb}", COL_AQUA))
+        }
+        if !shift {
+            out.push((loc_or("message.rftoolsbuilder.shiftmessage", "<Press Shift>"), COL_MUTED))
+        } else {
+            let desc: str = match mk {
+                .Builder => "Build, void, quarry, pump, copy/move/swap, and collect",
+                .ChamberCtrl => "One of 8 corners of a Space Chamber",
+                .Shield { .. } => "Forms a shield from templates or a Shape Card",
+                .Scanner => "Scans world regions into a Shape Card",
+                .Composer => "Combines up to 9 Shape Cards (+, -, ^)",
+                .Projector => "Projects a 3D hologram of a Shape Card",
+                .Mover => "Moves Vehicle Cards along a Mover network",
+                .MoverCtrl => "Powers and routes a Mover network",
+                .VehicleBuilder => "Bakes a Space Chamber (<=16^3) into a Vehicle Card",
+            }
+            out.push((desc, COL_WHITE))
+        }
+    }
+    out
+}

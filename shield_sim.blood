@@ -1,0 +1,487 @@
+namespace rftoolsbuilder
+
+// Server-side simulation for Shield Projector Tiers 1..4 (`shield_block1..4`),
+// template-block BFS composition, disjoint Smart Wrench section linking,
+// Shape Card shields, `shielding_{solid,translucent,cutout}` placement,
+// camouflage mimic state tracking (`Gpu.set_block_mimic`), ordered entity
+// filters, and contact damage (`BEV_ENTITY_INSIDE`).
+//
+// Core gaps tracked honestly:
+// - GAP-RFTB-01: per-entity selective `getCollisionShape` (`EntityCollisionContext`)
+// - GAP-RFTB-02: arbitrary 24-bit RGB `shieldColor` tint, `skipRendering`, `getLightDampening`
+// - GAP-RFTB-03: offline player-attributed damage + synthetic Looting III weapon
+
+/// Calculates FE/t upkeep for an active Shield Projector (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn shield_calc_rf_per_tick(cfg: RftbConfig, s: ShieldState) -> i64 {
+    if !s.active && !s.composed { return 0i64 }
+    let n: i64 = s.blocks.len().to_i64() - 50i64
+    let units: i64 = if n < 10i64 { 10i64 } else { n }
+    let rf: i64 = cfg.shield_rf_base.to_i64() * units / 10i64
+    if s.render_mode == .Shield {
+        rf += cfg.shield_rf_shield.to_i64() * units / 10i64
+    } else if s.render_mode == .Mimic {
+        rf += cfg.shield_rf_camo.to_i64() * units / 10i64
+    }
+    let (_mb, _mr, _rt, _df, cost_f) = shield_tier_stats(cfg, s.tier)
+    let inf_mult: f64 = (4.0f64 - infuse_factor(s.infuse)) / 4.0f64
+    effective_rf(cfg, (rf.to_f64() * cost_f * inf_mult).to_i64())
+}
+
+/// Evaluates ordered `filters` for an entity of `kind` (and optional `player_name`).
+/// Returns the matching `SHIELD_ACT_*` bitmask (`0` = pass if no rule matches).
+@budget(max_heap_allocs: 0)
+pub fn shield_eval_filters(filters: [ShieldFilter], kind: ShieldFilterKind, player_name: str) -> u8 {
+    let i: u64 = 0u64
+    while i < filters.len() {
+        let fk: ShieldFilterKind = filters[i].kind
+        let fa: u8 = filters[i].action & SHIELD_ACT_MASK
+        if fk == .All { return fa }
+        if fk == kind {
+            if kind == .Player {
+                if filters[i].player_name.is_empty() || filters[i].player_name == player_name {
+                    return fa
+                }
+            } else {
+                return fa
+            }
+        }
+        i += 1u64
+    }
+    SHIELD_ACT_PASS
+}
+
+/// Resolves the template block `state_id` for color `0..=3`.
+priv fn template_state_id(mut cat: BlockCatalog, color: u8) -> u32 needs { marrow.WorldRead } {
+    let name: str = match color {
+        0u8 => "rftoolsbuilder:blue_shield_template_block",
+        1u8 => "rftoolsbuilder:red_shield_template_block",
+        2u8 => "rftoolsbuilder:green_shield_template_block",
+        3u8 => "rftoolsbuilder:yellow_shield_template_block",
+        _ => "minecraft:air",
+    }
+    cat_state_id(mut cat, name) ?? 0u32
+}
+
+/// Resolves the `shielding_*` `state_id` for `(render_mode, tex, tile, block_light)`.
+priv fn shielding_state_id(
+    mut cat: BlockCatalog,
+    rm: ShieldRenderMode,
+    tex: ShieldTex,
+    tile: u8,
+    block_light: bool,
+) -> u32 needs { marrow.WorldRead } {
+    let blk: str = match rm {
+        .Solid => "rftoolsbuilder:shielding_solid",
+        .Mimic => "rftoolsbuilder:shielding_solid",
+        .Invisible => "rftoolsbuilder:shielding_cutout",
+        _ => "rftoolsbuilder:shielding_translucent",
+    }
+    let rstr: str = match rm {
+        .Invisible => "invisible",
+        .Shield => "shield",
+        .Mimic => "mimic",
+        .Transp => "transp",
+        .Solid => "solid",
+    }
+    let tstr: str = match tex { .Shield => "shield", .Stripes => "stripes" }
+    let ostr: str = if block_light { "true" } else { "false" }
+    let t: u8 = tile & 3u8
+    let full: str = "${blk}[opaque=${ostr},render=${rstr},tex=${tstr},tile=${t}]"
+    if cat_state_id(mut cat, full) is .Some(id) { return id }
+    cat_state_id(mut cat, blk) ?? 0u32
+}
+
+/// Recomputes `s.mimic_state_id` from `s.slot_camo`.
+pub fn shield_refresh_mimic(mut cat: BlockCatalog, mut s: ShieldState) needs { marrow.WorldRead } {
+    s.mimic_state_id = 0u32
+    if s.render_mode != .Mimic || s.slot_camo.is_empty() { return }
+    if marrow.WorldRead.item_to_block(s.slot_camo.item_hash) is .Some(sid) {
+        if sid != 0u32 && !is_shielding_hash(cat_base_hash(mut cat, sid)) {
+            s.mimic_state_id = sid
+        }
+    }
+}
+
+/// Places or clears active `shielding_*` blocks in-world for `s` and updates `shield_owner`.
+pub fn shield_apply_world(
+    cfg: RftbConfig,
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    pos: DimPos,
+    mut s: ShieldState,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rm: ShieldRenderMode = if s.render_mode == .Invisible && !cfg.allow_invisible_shield {
+        .Shield
+    } else {
+        s.render_mode
+    }
+    shield_refresh_mimic(mut cat, mut s)
+    let eff_rm: ShieldRenderMode = if rm == .Mimic && s.mimic_state_id == 0u32 { .Shield } else { rm }
+
+    let i: u64 = 0u64
+    while i < s.blocks.len() {
+        let rb: RelShieldBlock = s.blocks[i]
+        i += 1u64
+        let wp: DimPos = pos.offset(rb.dx.to_i32(), rb.dy.to_i32(), rb.dz.to_i32())
+        if !in_world_bounds(wp.dim, wp.x, wp.y, wp.z) { continue }
+        let cur: u32 = marrow.WorldRead.get_block(wp.dim, wp.x, wp.y, wp.z)
+        let cur_bh: u64 = cat_base_hash(mut cat, cur)
+        if s.active {
+            let can_place: bool = is_air_state(cur)
+                || is_shielding_hash(cur_bh)
+                || shield_template_color(cur_bh).is_some()
+                || (get_block_facts(cur).flags & marrow.BLOCK_REPLACEABLE) != 0u32
+            if can_place {
+                let tile: u8 = (((wp.z & 1i32) * 2i32 + (wp.x & 1i32)) & 3i32).to_u8()
+                let sid: u32 = shielding_state_id(mut cat, eff_rm, s.texture, tile, s.block_light)
+                if sid != 0u32 {
+                    marrow.WorldWrite.set_block(wp.dim, wp.x, wp.y, wp.z, sid)
+                    owner_map.insert(wp, pos)
+                }
+            }
+        } else {
+            if is_shielding_hash(cur_bh) {
+                marrow.WorldWrite.set_block(wp.dim, wp.x, wp.y, wp.z, 0u32)
+            }
+            let _ = owner_map.remove(wp)
+        }
+    }
+    s.visual_rev += 1u32
+}
+
+/// Flood-fills connected template blocks of `color` starting at `seed` (6-connected, or 26-connected when `diag`).
+priv fn collect_templates_bfs(
+    mut cat: BlockCatalog,
+    origin: DimPos,
+    seed: Pos3,
+    color: u8,
+    max_blocks: u64,
+    diag: bool,
+    mut out: Vec<RelShieldBlock>,
+    mut seen: Set<Pos3>,
+) needs { marrow.WorldRead } {
+    let queue: Vec<Pos3> = Vec.new<Pos3>()
+    if seen.contains(seed) { return }
+    let _ = seen.insert(seed)
+    queue.push(seed)
+    let head: u64 = 0u64
+    while head < queue.len() && out.len() < max_blocks {
+        let p: Pos3 = queue[head]
+        head += 1u64
+        let dx: i32 = p.x - origin.x
+        let dy: i32 = p.y - origin.y
+        let dz: i32 = p.z - origin.z
+        if dx < -32000i32 || dx > 32000i32 || dy < -32000i32 || dy > 32000i32 || dz < -32000i32 || dz > 32000i32 {
+            continue
+        }
+        let sid: u32 = marrow.WorldRead.get_block(origin.dim, p.x, p.y, p.z)
+        let tc: Option<u8> = shield_template_color(cat_base_hash(mut cat, sid))
+        if tc != .Some(color) { continue }
+        out.push(RelShieldBlock { dx: dx.to_i16(), dy: dy.to_i16(), dz: dz.to_i16(), template_color: color })
+
+        if diag {
+            let ox: i32 = -1i32
+            while ox <= 1i32 {
+                let oy: i32 = -1i32
+                while oy <= 1i32 {
+                    let oz: i32 = -1i32
+                    while oz <= 1i32 {
+                        if ox != 0i32 || oy != 0i32 || oz != 0i32 {
+                            let np: Pos3 = pos3(p.x + ox, p.y + oy, p.z + oz)
+                            if !seen.contains(np) && seen.len() < max_blocks * 6u64 + 64u64 {
+                                let nsid: u32 = marrow.WorldRead.get_block(origin.dim, np.x, np.y, np.z)
+                                if shield_template_color(cat_base_hash(mut cat, nsid)) == .Some(color) {
+                                    let _ = seen.insert(np)
+                                    queue.push(np)
+                                }
+                            }
+                        }
+                        oz += 1i32
+                    }
+                    oy += 1i32
+                }
+                ox += 1i32
+            }
+        } else {
+            let f: u8 = 0u8
+            while f < 6u8 {
+                let (ox, oy, oz) = face_delta(f)
+                let np: Pos3 = pos3(p.x + ox, p.y + oy, p.z + oz)
+                if !seen.contains(np) {
+                    let nsid: u32 = marrow.WorldRead.get_block(origin.dim, np.x, np.y, np.z)
+                    if shield_template_color(cat_base_hash(mut cat, nsid)) == .Some(color) {
+                        let _ = seen.insert(np)
+                        queue.push(np)
+                    }
+                }
+                f += 1u8
+            }
+        }
+    }
+}
+
+/// Composes a shield from `slot_shape` (if present) or adjacent matching-color template blocks.
+pub fn shield_compose(
+    cfg: RftbConfig,
+    scans: Map<i32, ScanData>,
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    pos: DimPos,
+    mut s: ShieldState,
+    diag: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s.composed { return true }
+    let (max_b, _mr, _rt, _df, _cf) = shield_tier_stats(cfg, s.tier)
+    let cap: u64 = max_b.to_u64()
+    s.blocks.clear()
+
+    if !s.slot_shape.is_empty() && card_is_shape(card_type_of(s.slot_shape.item_hash)) {
+        let cd: ShapeCardData = read_shape_card_saved(s.slot_shape)
+        let dim: Pos3 = clamp_shape_dim(cd.dim, cfg.max_shield_dim)
+        let off: Pos3 = clamp_shape_offset(cd.offset, cfg.max_shield_offset)
+        let mn: Pos3 = shape_min_corner(pos.xyz(), dim, off)
+        let mx: Pos3 = shape_max_corner_incl(pos.xyz(), dim, off)
+        let checked: u64 = 0u64
+        let y: i32 = mn.y
+        while y <= mx.y && s.blocks.len() < cap && checked < 262_144u64 {
+            let z: i32 = mn.z
+            while z <= mx.z && s.blocks.len() < cap && checked < 262_144u64 {
+                let x: i32 = mn.x
+                while x <= mx.x && s.blocks.len() < cap && checked < 262_144u64 {
+                    checked += 1u64
+                    if (x != pos.x || y != pos.y || z != pos.z) && in_world_bounds(pos.dim, x, y, z) {
+                        if eval_shape_card(cd, scans, pos.xyz(), dim, off, x, y, z).hit {
+                            let dx: i32 = x - pos.x
+                            let dy: i32 = y - pos.y
+                            let dz: i32 = z - pos.z
+                            s.blocks.push(RelShieldBlock { dx: dx.to_i16(), dy: dy.to_i16(), dz: dz.to_i16(), template_color: 255u8 })
+                        }
+                    }
+                    x += 1i32
+                }
+                z += 1i32
+            }
+            y += 1i32
+        }
+        s.template_color = 255u8
+    } else {
+        // Find first adjacent template block color.
+        let found_col: Option<u8> = .None
+        let f: u8 = 0u8
+        while f < 6u8 {
+            let (ox, oy, oz) = face_delta(f)
+            let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x + ox, pos.y + oy, pos.z + oz)
+            if shield_template_color(cat_base_hash(mut cat, sid)) is .Some(col) {
+                found_col = .Some(col)
+                break
+            }
+            f += 1u8
+        }
+        let .Some(col) = found_col else {
+            s.status = "No adjacent shield template or shape card!"
+            return false
+        }
+        let seen: Set<Pos3> = Set.new<Pos3>()
+        f = 0u8
+        while f < 6u8 && s.blocks.len() < cap {
+            let (ox, oy, oz) = face_delta(f)
+            collect_templates_bfs(mut cat, pos, pos3(pos.x + ox, pos.y + oy, pos.z + oz), col, cap, diag, mut s.blocks, mut seen)
+            f += 1u8
+        }
+        s.template_color = col
+        // Consume template blocks into the shield.
+        let i: u64 = 0u64
+        while i < s.blocks.len() {
+            let rb: RelShieldBlock = s.blocks[i]
+            marrow.WorldWrite.set_block(pos.dim, pos.x + rb.dx.to_i32(), pos.y + rb.dy.to_i32(), pos.z + rb.dz.to_i32(), 0u32)
+            i += 1u64
+        }
+    }
+
+    if s.blocks.is_empty() {
+        s.status = "No shield blocks found!"
+        return false
+    }
+    s.composed = true
+    let power: u8 = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+    let rf: i64 = shield_calc_rf_per_tick(cfg, s)
+    s.active = redstone_enabled(s.rs_mode, power) && s.energy >= rf
+    s.status = "Composed (${s.blocks.len()} blocks)"
+    shield_apply_world(cfg, mut cat, mut owner_map, pos, mut s)
+    true
+}
+
+/// Adds a disjoint template-block section via Smart Wrench Select mode (up to `max_disjoint_shield_dist`).
+pub fn shield_add_disjoint(
+    cfg: RftbConfig,
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    pos: DimPos,
+    mut s: ShieldState,
+    target: DimPos,
+) -> (bool, str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if target.dim != pos.dim { return (false, "Target is in another dimension!") }
+    let dx: i64 = (target.x - pos.x).to_i64()
+    let dy: i64 = (target.y - pos.y).to_i64()
+    let dz: i64 = (target.z - pos.z).to_i64()
+    let md: i64 = cfg.max_disjoint_shield_dist.to_i64()
+    if dx * dx + dy * dy + dz * dz > md * md {
+        return (false, "Too far from Shield Projector!")
+    }
+    let sid: u32 = marrow.WorldRead.get_block(target.dim, target.x, target.y, target.z)
+    let .Some(col) = shield_template_color(cat_base_hash(mut cat, sid)) else {
+        return (false, "Select a Shield Template block!")
+    }
+    let (max_b, _mr, _rt, _df, _cf) = shield_tier_stats(cfg, s.tier)
+    let cap: u64 = max_b.to_u64()
+    let seen: Set<Pos3> = Set.new<Pos3>()
+    let i: u64 = 0u64
+    while i < s.blocks.len() {
+        let rb: RelShieldBlock = s.blocks[i]
+        let _ = seen.insert(pos3(pos.x + rb.dx.to_i32(), pos.y + rb.dy.to_i32(), pos.z + rb.dz.to_i32()))
+        i += 1u64
+    }
+    let before: u64 = s.blocks.len()
+    collect_templates_bfs(mut cat, pos, target.xyz(), col, cap, true, mut s.blocks, mut seen)
+    let added: u64 = s.blocks.len() - before
+    if added == 0u64 { return (false, "Shield capacity reached or already added!") }
+    let j: u64 = before
+    while j < s.blocks.len() {
+        let rb: RelShieldBlock = s.blocks[j]
+        marrow.WorldWrite.set_block(pos.dim, pos.x + rb.dx.to_i32(), pos.y + rb.dy.to_i32(), pos.z + rb.dz.to_i32(), 0u32)
+        j += 1u64
+    }
+    s.composed = true
+    if s.template_color == 255u8 { s.template_color = col }
+    shield_apply_world(cfg, mut cat, mut owner_map, pos, mut s)
+    (true, "Added ${added} shield blocks!")
+}
+
+/// Decomposes a shield, restoring original template blocks (or air for Shape Card shields).
+pub fn shield_decompose(
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    pos: DimPos,
+    mut s: ShieldState,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !s.composed && s.blocks.is_empty() { return }
+    let i: u64 = 0u64
+    while i < s.blocks.len() {
+        let rb: RelShieldBlock = s.blocks[i]
+        i += 1u64
+        let wp: DimPos = pos.offset(rb.dx.to_i32(), rb.dy.to_i32(), rb.dz.to_i32())
+        let _ = owner_map.remove(wp)
+        if !in_world_bounds(wp.dim, wp.x, wp.y, wp.z) { continue }
+        let cur: u32 = marrow.WorldRead.get_block(wp.dim, wp.x, wp.y, wp.z)
+        let cur_bh: u64 = cat_base_hash(mut cat, cur)
+        if is_shielding_hash(cur_bh) || is_air_state(cur) {
+            let restore: u32 = if rb.template_color <= 3u8 { template_state_id(mut cat, rb.template_color) } else { 0u32 }
+            marrow.WorldWrite.set_block(wp.dim, wp.x, wp.y, wp.z, restore)
+        } else if rb.template_color <= 3u8 {
+            // Space was occupied while inactive: drop the template block so nothing is voided!
+            let tpath: str = match rb.template_color {
+                0u8 => BLK_TEMPLATE_BLUE,
+                1u8 => BLK_TEMPLATE_RED,
+                2u8 => BLK_TEMPLATE_GREEN,
+                _ => BLK_TEMPLATE_YELLOW,
+            }
+            let ds: SavedStack = SavedStack { item_hash: rftb_hash(tpath), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+            drop_saved_stack(wp, mut ds)
+        }
+    }
+    s.blocks.clear()
+    s.composed = false
+    s.active = false
+    s.template_color = 255u8
+    s.visual_rev += 1u32
+    s.status = "Decomposed"
+}
+
+/// Runs one server tick for a Shield Projector. Returns `true` if `active` or `energy` changed.
+pub fn tick_shield(
+    cfg: RftbConfig,
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    pos: DimPos,
+    mut s: ShieldState,
+) -> (bool, bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !s.composed { return (false, false) }
+    let power: u8 = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+    let want: bool = redstone_enabled(s.rs_mode, power)
+    let rf: i64 = shield_calc_rf_per_tick(cfg, s)
+    let can_run: bool = want && s.energy >= rf
+    let vis_changed: bool = false
+    let dirty: bool = false
+    if can_run != s.active {
+        s.active = can_run
+        shield_apply_world(cfg, mut cat, mut owner_map, pos, mut s)
+        s.status = if can_run { "Active (${s.blocks.len()} blocks)" } else if !want { "Disabled (redstone)" } else { "Low energy!" }
+        vis_changed = true
+        dirty = true
+    }
+    if s.active && rf > 0i64 {
+        s.energy -= rf
+        dirty = true
+    }
+    (dirty, vis_changed)
+}
+
+/// Handles `BEV_ENTITY_INSIDE` on an active `shielding_*` block (runs damage every 10 ticks).
+pub fn shield_on_entity_inside(
+    cfg: RftbConfig,
+    tick: u64,
+    mut s: ShieldState,
+    entity_bits: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !s.active || entity_bits == 0u64 { return false }
+    let eid: ai.EntityId = ai.EntityId { bits: entity_bits }
+    let .Some(ei) = marrow.WorldRead.entity_get(eid) else { return false }
+    let ed_opt: Option<marrow.EntityDetails> = marrow.WorldRead.entity_details(eid)
+    let is_player: bool = match ed_opt { .Some(ed) => (ed.flags & marrow.ED_FLAG_IS_PLAYER) != 0u32, .None => false }
+    let is_living: bool = match ed_opt { .Some(ed) => (ed.flags & marrow.ED_FLAG_LIVING) != 0u32, .None => ei.health > 0.0f32 }
+    let is_hostile: bool = (ei.flags & marrow.ENTITY_FLAG_HOSTILE) != 0u32
+
+    let kind: ShieldFilterKind = if is_player {
+        .Player
+    } else if !is_living {
+        .Item
+    } else if is_hostile {
+        .Hostile
+    } else {
+        .Passive
+    }
+    let pname: str = if is_player {
+        marrow.WorldRead.player_name((entity_bits & 0xFFFF_FFFFu64).to_u32())
+    } else {
+        ""
+    }
+    let act: u8 = shield_eval_filters(s.filters.view_of(), kind, pname)
+
+    // Non-living entities allowed to pass drop cleanly below the shield block (matches upstream).
+    if !is_living && (act & SHIELD_ACT_SOLID) == 0u8 {
+        let _ = marrow.WorldWrite.entity_set_pose(eid, ei.pos.x, ei.pos.y - 1.0f64, ei.pos.z, ei.yaw, ei.pitch)
+    }
+
+    if (act & SHIELD_ACT_DAMAGE) == 0u8 || (tick % 10u64) != 0u64 { return false }
+
+    let (_mb, _mr, _rt, dmg_f, cost_f) = shield_tier_stats(cfg, s.tier)
+    let inf: f64 = infuse_factor(s.infuse)
+    let base_rf: i64 = if s.damage_mode == .Player { cfg.shield_rf_damage_player.to_i64() } else { cfg.shield_rf_damage.to_i64() }
+    let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * cost_f * (4.0f64 - inf) / 4.0f64).to_i64())
+    if s.energy < rf { return false }
+    s.energy -= rf
+
+    let dmg: f32 = (cfg.shield_damage * dmg_f * (1.0f64 + inf / 2.0f64)).to_f32()
+    if s.damage_mode == .Player {
+        // Online owner attribution works today; offline fake-player + synthetic Looting III awaits GAP-RFTB-03
+        // (do NOT consume dimensional shards until GAP-RFTB-03 actually applies the Looting bonus!).
+        let oid: u32 = find_online_player_by_name(s.owner_name)
+        let attacker: ai.EntityId = if oid != 0u32 { ai.EntityId { bits: oid.to_u64() } } else { ai.EntityId.null() }
+        let dt: u64 = if oid != 0u32 { id_hash("minecraft:player_attack") } else { id_hash("minecraft:generic") }
+        let _ = marrow.WorldWrite.apply_damage(eid, dt, dmg, attacker)
+    } else {
+        let _ = marrow.WorldWrite.apply_damage(eid, id_hash("minecraft:generic"), dmg, ai.EntityId.null())
+    }
+    true
+}

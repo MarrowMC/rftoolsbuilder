@@ -1,0 +1,1123 @@
+namespace rftoolsbuilder
+
+// Server-side simulation for:
+// - Space Chamber Controller (8-corner validation) & Chamber Details summary
+// - Support Block (preview placement/clearing + 26-connected RMB flood-fill removal)
+// - Builder (Build, Void, Quarry/Silk/Fortune [loot gated on GAP-BG2-04], Pump,
+//   Liquid, Space Chamber Copy/Move/Swap/Back [BE NBT gated on GAP-BG2-01,
+//   cross-dim non-player entity gated on GAP-RFTB-04], and Collect items + XP).
+
+/// Maximum `support_block`s placed by one Builder preview (prevents runaway lag on 512^3 cards).
+priv const MAX_SUPPORT_PREVIEW: u64 = 4096u64
+/// Maximum `support_block`s removed in one RMB flood-fill.
+priv const MAX_SUPPORT_FLOOD: u64 = 16384u64
+/// Maximum non-matching/air coordinates skipped in a single Builder tick.
+priv const MAX_SKIP_PER_TICK: u32 = 128u32
+/// Maximum blocks scanned when building `GuiChamberDetails`.
+priv const MAX_CHAMBER_DETAIL_SCAN: u64 = 65536u64
+
+/// Zero-allocation check for whether a Builder has nothing to do this tick.
+@budget(max_heap_allocs: 0)
+pub fn builder_is_idle_fast(s: BuilderState, enabled: bool) -> bool {
+    !enabled && !s.was_enabled && s.overflow.is_empty() && !s.has_forced_chunk
+}
+
+/// Resolves and caches the 3 `support_block[status=ok|warn|error]` state IDs.
+pub fn ensure_support_sids(mut srv: ServerState, mut cat: BlockCatalog) -> [u32; 3] needs { marrow.WorldRead } {
+    if srv.support_sids[0u64] == 0u32 {
+        srv.support_sids[0u64] = cat_state_id(mut cat, "rftoolsbuilder:support_block[status=ok]") ?? 0u32
+    }
+    if srv.support_sids[1u64] == 0u32 {
+        srv.support_sids[1u64] = cat_state_id(mut cat, "rftoolsbuilder:support_block[status=warn]") ?? 0u32
+    }
+    if srv.support_sids[2u64] == 0u32 {
+        srv.support_sids[2u64] = cat_state_id(mut cat, "rftoolsbuilder:support_block[status=error]") ?? 0u32
+    }
+    srv.support_sids
+}
+
+/// Returns `true` when `state_id` is any `rftoolsbuilder:support_block` variant.
+pub fn is_support_state(mut cat: BlockCatalog, state_id: u32) -> bool needs { marrow.WorldRead } {
+    if state_id == 0u32 { return false }
+    cat_base_hash(mut cat, state_id) == rftb_hash(BLK_SUPPORT)
+}
+
+/// Removes all 26-connected `support_block`s starting at `start` (bounded to `MAX_SUPPORT_FLOOD`).
+pub fn remove_connected_support(mut cat: BlockCatalog, start: DimPos) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let queue: Vec<Pos3> = Vec.new<Pos3>()
+    let seen: Set<Pos3> = Set.new<Pos3>()
+    let s0: Pos3 = start.xyz()
+    queue.push(s0)
+    let _ = seen.insert(s0)
+    let removed: u32 = 0u32
+    let head: u64 = 0u64
+    while head < queue.len() && removed.to_u64() < MAX_SUPPORT_FLOOD {
+        let p: Pos3 = queue[head]
+        head += 1u64
+        let sid: u32 = marrow.WorldRead.get_block(start.dim, p.x, p.y, p.z)
+        if !is_support_state(mut cat, sid) { continue }
+        marrow.WorldWrite.set_block(start.dim, p.x, p.y, p.z, 0u32)
+        removed += 1u32
+        let dx: i32 = -1i32
+        while dx <= 1i32 {
+            let dy: i32 = -1i32
+            while dy <= 1i32 {
+                let dz: i32 = -1i32
+                while dz <= 1i32 {
+                    if dx != 0i32 || dy != 0i32 || dz != 0i32 {
+                        let np: Pos3 = pos3(p.x + dx, p.y + dy, p.z + dz)
+                        if !seen.contains(np) && seen.len() < MAX_SUPPORT_FLOOD {
+                            let nsid: u32 = marrow.WorldRead.get_block(start.dim, np.x, np.y, np.z)
+                            if is_support_state(mut cat, nsid) {
+                                let _ = seen.insert(np)
+                                queue.push(np)
+                            }
+                        }
+                    }
+                    dz += 1i32
+                }
+                dy += 1i32
+            }
+            dx += 1i32
+        }
+    }
+    removed
+}
+
+/// Validates the 8-corner Space Chamber anchored at controller `pos` (exact upstream logic).
+/// Returns `(ok, message)`.
+pub fn create_space_chamber(
+    mut world: WorldData,
+    mut cat: BlockCatalog,
+    cfg: RftbConfig,
+    pos: DimPos,
+) -> (bool, str) needs { marrow.WorldRead } {
+    let sc_hash: u64 = rftb_hash(BLK_SPACE_CHAMBER)
+    let x1: i32 = pos.x
+    let y1: i32 = pos.y
+    let z1: i32 = pos.z
+    let x2: i32 = x1
+    let y2: i32 = y1
+    let z2: i32 = z1
+    let max_d: i32 = clamp_i32(cfg.max_space_chamber_dim, 3i32, 512i32)
+
+    let i: i32 = 1i32
+    while i < max_d {
+        if x2 == x1 {
+            if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x1 - i, y1, z1)) == sc_hash {
+                x2 = x1 - i
+            } else if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x1 + i, y1, z1)) == sc_hash {
+                x2 = x1 + i
+            }
+        }
+        if z2 == z1 {
+            if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x1, y1, z1 - i)) == sc_hash {
+                z2 = z1 - i
+            } else if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x1, y1, z1 + i)) == sc_hash {
+                z2 = z1 + i
+            }
+        }
+        if x2 != x1 && z2 != z1 { break }
+        i += 1i32
+    }
+    if x1 == x2 || z1 == z2 {
+        return (false, "Not a valid chamber shape!")
+    }
+    if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x2, y1, z2)) != sc_hash {
+        return (false, "Not a valid chamber shape!")
+    }
+    i = 1i32
+    while i < max_d {
+        if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x1, y1 - i, z1)) == sc_hash {
+            y2 = y1 - i
+            break
+        }
+        if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x1, y1 + i, z1)) == sc_hash {
+            y2 = y1 + i
+            break
+        }
+        i += 1i32
+    }
+    if y1 == y2 {
+        return (false, "Not a valid chamber shape!")
+    }
+    if cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x2, y2, z2)) != sc_hash
+        || cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x1, y2, z2)) != sc_hash
+        || cat_base_hash(mut cat, marrow.WorldRead.get_block(pos.dim, x2, y2, z1)) != sc_hash {
+        return (false, "Not a valid chamber shape!")
+    }
+
+    let mn: Pos3 = pos3(
+        (if x1 < x2 { x1 } else { x2 }) + 1i32,
+        (if y1 < y2 { y1 } else { y2 }) + 1i32,
+        (if z1 < z2 { z1 } else { z2 }) + 1i32,
+    )
+    let mx: Pos3 = pos3(
+        (if x1 > x2 { x1 } else { x2 }) - 1i32,
+        (if y1 > y2 { y1 } else { y2 }) - 1i32,
+        (if z1 > z2 { z1 } else { z2 }) - 1i32,
+    )
+    if mn.x > mx.x || mn.y > mx.y || mn.z > mx.z {
+        return (false, "Chamber is too small!")
+    }
+
+    let ctrl: ChamberCtrlState = world.chamber_ctrls.lookup(pos) ?? ChamberCtrlState.new(-1i32)
+    if ctrl.channel < 0i32 {
+        ctrl.channel = world.next_channel
+        world.next_channel += 1i32
+    }
+    ctrl.valid = true
+    ctrl.min_c = mn
+    ctrl.max_c = mx
+    world.chamber_ctrls.insert(pos, ctrl)
+    world.chambers.insert(ctrl.channel, ChamberChannel {
+        channel: ctrl.channel, dim: pos.dim, min_c: mn, max_c: mx, valid: true,
+    })
+    world.dirty = true
+    (true, "Chamber successfully created! (Channel ${ctrl.channel})")
+}
+
+/// Collects aggregated block and entity rows for `GuiChamberDetails`.
+pub fn collect_chamber_details(
+    mut cat: BlockCatalog,
+    cfg: RftbConfig,
+    ch: ChamberChannel,
+) -> Vec<ChamberDetailRow> needs { marrow.WorldRead } {
+    let rows: Vec<ChamberDetailRow> = Vec.new<ChamberDetailRow>()
+    if !ch.valid { return rows }
+    let idx_by_hash: Map<u64, u64> = Map.new<u64, u64>()
+    let per_blk: i64 = effective_rf(cfg, cfg.builder_rf_per_op.to_i64())
+    let scanned: u64 = 0u64
+    let y: i32 = ch.min_c.y
+    while y <= ch.max_c.y && scanned < MAX_CHAMBER_DETAIL_SCAN {
+        let z: i32 = ch.min_c.z
+        while z <= ch.max_c.z && scanned < MAX_CHAMBER_DETAIL_SCAN {
+            let x: i32 = ch.min_c.x
+            while x <= ch.max_c.x && scanned < MAX_CHAMBER_DETAIL_SCAN {
+                scanned += 1u64
+                let sid: u32 = marrow.WorldRead.get_block(ch.dim, x, y, z)
+                if !is_air_state(sid) {
+                    let bh: u64 = cat_base_hash(mut cat, sid)
+                    if idx_by_hash.lookup(bh) is .Some(ri) {
+                        rows[ri].count += 1u32
+                        rows[ri].cost += per_blk
+                    } else if rows.len() < 128u64 {
+                        let ih: u64 = marrow.WorldRead.block_to_item(sid)
+                        let nm: str = state_base_name(cat_state_name(mut cat, sid))
+                        let ri: u64 = rows.len()
+                        idx_by_hash.insert(bh, ri)
+                        rows.push(ChamberDetailRow {
+                            item_hash: ih, label: nm, count: 1u32, cost: per_blk, is_entity: false,
+                        })
+                    }
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+
+    // Entities inside chamber AABB.
+    let ebuf: [ai.EntityId; 128] = [ai.EntityId.null(); 128]
+    let en: u32 = marrow.WorldRead.entity_query_box(
+        ch.dim,
+        marrow.Vec3d { x: ch.min_c.x.to_f64(), y: ch.min_c.y.to_f64(), z: ch.min_c.z.to_f64() },
+        marrow.Vec3d { x: (ch.max_c.x + 1i32).to_f64(), y: (ch.max_c.y + 1i32).to_f64(), z: (ch.max_c.z + 1i32).to_f64() },
+        mut ebuf,
+    )
+    let elim: u64 = if en.to_u64() > 128u64 { 128u64 } else { en.to_u64() }
+    let eidx: Map<u64, u64> = Map.new<u64, u64>()
+    let i: u64 = 0u64
+    while i < elim {
+        let eid: ai.EntityId = ebuf[i]
+        i += 1u64
+        if marrow.WorldRead.entity_get(eid) is .Some(ei) {
+            let is_pl: bool = match marrow.WorldRead.entity_details(eid) {
+                .Some(ed) => (ed.flags & marrow.ED_FLAG_IS_PLAYER) != 0u32,
+                .None => false,
+            }
+            let cost: i64 = effective_rf(cfg, if is_pl { cfg.builder_rf_per_player.to_i64() } else { cfg.builder_rf_per_entity.to_i64() })
+            if eidx.lookup(ei.type_hash) is .Some(ri) {
+                rows[ri].count += 1u32
+                rows[ri].cost += cost
+            } else if rows.len() < 160u64 {
+                let nbuf: [u8; 64] = [0u8; 64]
+                let nl: i64 = marrow.WorldRead.entity_display_name(eid, mut nbuf)
+                let lbl: str = if nl > 0i64 && nl <= 64i64 {
+                    std.text.from_utf8_slice(nbuf[0u64..nl.to_u64()]) ?? "Entity"
+                } else {
+                    if is_pl { "Player" } else { "Entity" }
+                }
+                let ri: u64 = rows.len()
+                eidx.insert(ei.type_hash, ri)
+                rows.push(ChamberDetailRow {
+                    item_hash: 0u64, label: lbl, count: 1u32, cost, is_entity: true,
+                })
+            }
+        }
+    }
+    rows
+}
+
+/// Releases any chunk currently force-loaded by `b`.
+pub fn builder_release_chunk(pos: DimPos, mut b: BuilderState) needs { marrow.WorldWrite } {
+    if b.has_forced_chunk {
+        let _ = marrow.WorldWrite.chunk_force(pos.dim, b.forced_cx, b.forced_cz, false)
+        b.has_forced_chunk = false
+    }
+}
+
+priv fn builder_update_forced_chunk(cfg: RftbConfig, pos: DimPos, mut b: BuilderState, target: Pos3) needs { marrow.WorldWrite } {
+    if !cfg.quarry_chunkloads {
+        builder_release_chunk(pos, mut b)
+        return
+    }
+    let cx: i32 = target.x >> 4i32
+    let cz: i32 = target.z >> 4i32
+    if b.has_forced_chunk && b.forced_cx == cx && b.forced_cz == cz { return }
+    builder_release_chunk(pos, mut b)
+    if marrow.WorldWrite.chunk_force(pos.dim, cx, cz, true) {
+        b.has_forced_chunk = true
+        b.forced_cx = cx
+        b.forced_cz = cz
+    }
+}
+
+/// Clears all `support_block`s previously placed by `b`.
+pub fn builder_clear_support(mut cat: BlockCatalog, pos: DimPos, mut b: BuilderState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < b.support_placed.len() {
+        let p: Pos3 = b.support_placed[i]
+        let sid: u32 = marrow.WorldRead.get_block(pos.dim, p.x, p.y, p.z)
+        if is_support_state(mut cat, sid) {
+            marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, 0u32)
+        }
+        i += 1u64
+    }
+    b.support_placed.clear()
+}
+
+/// Recomputes `b.min_box`, `b.max_box`, and `b.total_count` from `b.slot_card`.
+pub fn builder_recalc_box(
+    cfg: RftbConfig,
+    chambers: Map<i32, ChamberChannel>,
+    pos: DimPos,
+    mut b: BuilderState,
+) -> bool needs { marrow.WorldRead } {
+    let ct: CardType = card_type_of(b.slot_card.item_hash)
+    if ct == .None {
+        b.box_valid = false
+        b.has_scan = false
+        b.total_count = 0u64
+        b.done_count = 0u64
+        return false
+    }
+    let cd: ShapeCardData = read_shape_card_saved(b.slot_card)
+    if ct == .Space {
+        let .Some(ch) = chambers.lookup(cd.channel) else {
+            b.box_valid = false
+            b.last_error = "Space card not linked!"
+            return false
+        }
+        if !ch.valid {
+            b.box_valid = false
+            b.last_error = "Invalid space chamber!"
+            return false
+        }
+        let raw_span: Pos3 = pos3(
+            ch.max_c.x - ch.min_c.x + 1i32,
+            ch.max_c.y - ch.min_c.y + 1i32,
+            ch.max_c.z - ch.min_c.z + 1i32,
+        )
+        let span: Pos3 = rotate_span(raw_span, b.rotate)
+        let bsid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+        let facing: u8 = read_facing_prop(bsid)
+        let off: Pos3 = position_chamber_box(facing, span, b.anchor)
+        let mn: Pos3 = pos3(pos.x + off.x, pos.y + off.y, pos.z + off.z)
+        let mx: Pos3 = pos3(mn.x + span.x - 1i32, mn.y + span.y - 1i32, mn.z + span.z - 1i32)
+        b.min_box = mn
+        b.max_box = mx
+        b.total_count = box_volume(mn, mx)
+        b.box_valid = b.total_count > 0u64
+        return b.box_valid
+    }
+    let dim: Pos3 = clamp_shape_dim(cd.dim, cfg.max_builder_dim)
+    let off: Pos3 = clamp_shape_offset(cd.offset, cfg.max_builder_offset)
+    let mn: Pos3 = shape_min_corner(pos.xyz(), dim, off)
+    let mx: Pos3 = shape_max_corner_incl(pos.xyz(), dim, off)
+    b.min_box = mn
+    b.max_box = mx
+    b.total_count = box_volume(mn, mx)
+    b.box_valid = b.total_count > 0u64
+    b.box_valid
+}
+
+@budget(max_heap_allocs: 0)
+priv fn card_top_down(ct: CardType) -> bool {
+    card_is_quarry(ct) || ct == .Void || ct == .Pump || ct == .PumpClear
+}
+
+/// Restarts the Builder's scan cursor from the beginning of its box.
+pub fn builder_restart(
+    cfg: RftbConfig,
+    chambers: Map<i32, ChamberChannel>,
+    pos: DimPos,
+    mut b: BuilderState,
+) needs { marrow.WorldRead } {
+    b.last_error = ""
+    b.done_count = 0u64
+    if !builder_recalc_box(cfg, chambers, pos, mut b) {
+        b.has_scan = false
+        return
+    }
+    let ct: CardType = card_type_of(b.slot_card.item_hash)
+    b.scan = start_box_pos(b.min_box, b.max_box, card_top_down(ct))
+    b.has_scan = true
+}
+
+/// Places translucent `support_block` preview blocks for `b` (capped at `MAX_SUPPORT_PREVIEW`).
+pub fn builder_make_support(
+    cfg: RftbConfig,
+    chambers: Map<i32, ChamberChannel>,
+    scans: Map<i32, ScanData>,
+    sids: [u32; 3],
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mut b: BuilderState,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    builder_clear_support(mut cat, pos, mut b)
+    if !b.support_mode || sids[0u64] == 0u32 { return }
+    if !builder_recalc_box(cfg, chambers, pos, mut b) { return }
+    let ct: CardType = card_type_of(b.slot_card.item_hash)
+    let cd: ShapeCardData = read_shape_card_saved(b.slot_card)
+    let dim: Pos3 = clamp_shape_dim(cd.dim, cfg.max_builder_dim)
+    let off: Pos3 = clamp_shape_offset(cd.offset, cfg.max_builder_offset)
+    let vol: u64 = box_volume(b.min_box, b.max_box)
+    let outline_only: bool = vol > 32768u64 || ct == .Space || card_is_quarry(ct) || ct == .Void || ct == .Pump || ct == .PumpClear
+
+    let y: i32 = b.min_box.y
+    while y <= b.max_box.y && b.support_placed.len() < MAX_SUPPORT_PREVIEW {
+        let z: i32 = b.min_box.z
+        while z <= b.max_box.z && b.support_placed.len() < MAX_SUPPORT_PREVIEW {
+            let x: i32 = b.min_box.x
+            while x <= b.max_box.x && b.support_placed.len() < MAX_SUPPORT_PREVIEW {
+                let want: bool = if outline_only {
+                    let ex: bool = x == b.min_box.x || x == b.max_box.x
+                    let ey: bool = y == b.min_box.y || y == b.max_box.y
+                    let ez: bool = z == b.min_box.z || z == b.max_box.z
+                    (ex && ey) || (ex && ez) || (ey && ez)
+                } else {
+                    eval_shape_card(cd, scans, pos.xyz(), dim, off, x, y, z).hit
+                }
+                if want && in_world_bounds(pos.dim, x, y, z) {
+                    let cur: u32 = marrow.WorldRead.get_block(pos.dim, x, y, z)
+                    if is_air_state(cur) {
+                        let st_idx: u64 = if ct == .Space {
+                            match chambers.lookup(cd.channel) {
+                                .Some(ch) => if ch.dim == pos.dim && boxes_overlap(ch.min_c, ch.max_c, b.min_box, b.max_box) { 2u64 } else { 0u64 },
+                                .None => 2u64,
+                            }
+                        } else {
+                            0u64
+                        }
+                        let use_sid: u32 = if sids[st_idx] != 0u32 { sids[st_idx] } else { sids[0u64] }
+                        marrow.WorldWrite.set_block(pos.dim, x, y, z, use_sid)
+                        b.support_placed.push(pos3(x, y, z))
+                    }
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn play_block_sound(silent: bool, dim: i32, p: Pos3, state_id: u32, is_break: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if silent || state_id == 0u32 { return }
+    let .Some(bs) = marrow.WorldRead.block_sounds(state_id) else { return }
+    let sh: u64 = if is_break { bs.break_hash } else { bs.place_hash }
+    if sh == 0u64 { return }
+    let vp: marrow.Vec3d = marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64() + 0.5f64, z: p.z.to_f64() + 0.5f64 }
+    let vol: f32 = if bs.volume > 0.0f32 { bs.volume * 0.5f32 } else { 0.5f32 }
+    let pit: f32 = if bs.pitch > 0.0f32 { bs.pitch } else { 1.0f32 }
+    marrow.WorldWrite.play_sound(sh, 0u64, dim, vp, vol, pit, 0u16)
+}
+
+priv fn owner_may_interact(b: BuilderState, dim: i32, p: Pos3) -> bool needs { marrow.WorldRead } {
+    if b.owner_id == 0u32 { return true }
+    // Only enforce when owner is still online; offline machines still enforce world_border & dontremoveme.
+    if marrow.WorldRead.player_vitals(b.owner_id).is_none() { return true }
+    marrow.WorldRead.player_may_interact(b.owner_id, dim, p.x, p.y, p.z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn in_builder_3x3(bpos: DimPos, p: Pos3) -> bool {
+    p.x >= bpos.x - 1i32 && p.x <= bpos.x + 1i32
+        && p.y >= bpos.y - 1i32 && p.y <= bpos.y + 1i32
+        && p.z >= bpos.z - 1i32 && p.z <= bpos.z + 1i32
+}
+
+priv fn flush_overflow(pos: DimPos, mut b: BuilderState) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if b.overflow.is_empty() { return true }
+    let kept: Vec<SavedStack> = Vec.new<SavedStack>()
+    let i: u64 = 0u64
+    while i < b.overflow.len() {
+        let s: SavedStack = b.overflow[i].clone_stack()
+        i += 1u64
+        if s.is_empty() { continue }
+        let sh: marrow.StackHandle = saved_to_live(mut s)
+        let rem: u32 = insert_above_below(pos, s.item_hash, stack_meta_id(sh), s.count, false)
+        if rem > 0u32 {
+            s.count = rem
+            kept.push(move s)
+        }
+    }
+    b.overflow = move kept
+    b.overflow.is_empty()
+}
+
+/// Step outcome for one Builder voxel.
+@derive(Copy, Eq)
+priv enum StepRes {
+    /// Completed a real block op; advance cursor and decrement op budget.
+    Done
+    /// Skipped (air / outside shape / filtered); advance cursor, decrement skip budget only.
+    Skip
+    /// Suspended (low FE / waiting on inventory / blocked); do NOT advance cursor, stop tick.
+    Wait
+}
+
+priv fn wait_or_skip(mut b: BuilderState, msg: str) -> StepRes {
+    b.last_error = msg.clone()
+    if b.wait_mode { .Wait } else { .Skip }
+}
+
+priv fn step_shaped_block(
+    cfg: RftbConfig,
+    scans: Map<i32, ScanData>,
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mut b: BuilderState,
+    ct: CardType,
+    cd: ShapeCardData,
+    has_filter: bool,
+    filter: FilterData,
+    p: Pos3,
+    ev: ShapeEval,
+) -> StepRes needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if !in_world_bounds(pos.dim, p.x, p.y, p.z) { return .Skip }
+    if p.x == pos.x && p.y == pos.y && p.z == pos.z { return .Skip }
+    if !owner_may_interact(b, pos.dim, p) {
+        return wait_or_skip(mut b, "No permission at target!")
+    }
+
+    let inf: f64 = infuse_factor(b.infuse)
+    let inf_mult: f64 = (4.0f64 - inf) / 4.0f64
+    let base_rf: i64 = card_base_rf(cfg, ct)
+    let src_sid: u32 = marrow.WorldRead.get_block(pos.dim, p.x, p.y, p.z)
+    let src_facts: marrow.BlockFacts = get_block_facts(src_sid)
+
+    // --- 1. Build (CARD_SHAPE) ---
+    if ct == .Shape {
+        let is_empty_or_rep: bool = is_air_state(src_sid)
+            || (src_facts.flags & marrow.BLOCK_REPLACEABLE) != 0u32
+            || is_support_state(mut cat, src_sid)
+        if !is_empty_or_rep { return .Skip }
+        let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * inf_mult).to_i64())
+        if b.energy < rf {
+            b.last_error = "Not enough energy!"
+            return .Wait
+        }
+        let want_item: u64 = ev.ghost_item_hash
+        let want_state_override: u32 = 0u32
+        if want_item == 0u64 && ev.scan_id > 0i32 && ev.scan_pal_1 > 0u8 {
+            if scans.get_view(ev.scan_id) is .Some(sc) {
+                let pi: u64 = ev.scan_pal_1.to_u64() - 1u64
+                if pi < sc.palette.len() {
+                    if cat_state_id(mut cat, sc.palette[pi]) is .Some(psid) {
+                        want_state_override = psid
+                        want_item = marrow.WorldRead.block_to_item(psid)
+                    }
+                }
+            }
+        }
+        let .Some((_ih, place_sid0)) = take_placeable_above_below(mut cat, pos, want_item, has_filter, filter) else {
+            return wait_or_skip(mut b, "No usable block in chest above/below")
+        }
+        let place_sid: u32 = if want_state_override != 0u32 { want_state_override } else { place_sid0 }
+        marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, place_sid)
+        b.energy -= rf
+        b.last_error = ""
+        play_block_sound(b.silent, pos.dim, p, place_sid, false)
+        return .Done
+    }
+
+    // --- 2. Void (CARD_VOID) ---
+    if ct == .Void {
+        if in_builder_3x3(pos, p) { return .Skip }
+        if is_air_state(src_sid) || is_support_state(mut cat, src_sid) { return .Skip }
+        if !is_block_removable(mut cat, src_sid, src_facts) { return .Skip }
+        if (src_facts.flags & marrow.BLOCK_ENTITY) != 0u32 {
+            // Never silently void block entities (chests/machines) without explicit BE handling.
+            return .Skip
+        }
+        let hard_f: f64 = if src_facts.hardness > 1.0f32 { 1.0f64 + src_facts.hardness.to_f64() * 0.1f64 } else { 1.0f64 }
+        let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * inf_mult * hard_f).to_i64())
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        if has_filter {
+            let ih: u64 = marrow.WorldRead.block_to_item(src_sid)
+            if !filter_matches(mut cat, filter, ih, 0u32) {
+                let srf: i64 = effective_rf(cfg, cfg.builder_rf_per_skipped.to_i64())
+                let chg: i64 = if srf < rf { srf } else { rf }
+                b.energy -= chg
+                return .Skip
+            }
+        }
+        play_block_sound(b.silent, pos.dim, p, src_sid, true)
+        let _ = marrow.WorldWrite.set_block_flags(pos.dim, p.x, p.y, p.z, 0u32,
+            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+        b.energy -= rf
+        b.last_error = ""
+        return .Done
+    }
+
+    // --- 3. Quarry (6 cards) ---
+    if card_is_quarry(ct) {
+        if !cfg.quarry_allowed { b.last_error = "Quarry disabled in config!"; return .Wait }
+        let clearing: bool = card_is_clearing(ct)
+        if clearing && !cfg.clearing_quarry_allowed { b.last_error = "Clearing quarry disabled!"; return .Wait }
+        if in_builder_3x3(pos, p) { return .Skip }
+        if is_air_state(src_sid) || is_support_state(mut cat, src_sid) { return .Skip }
+        if (src_facts.flags & marrow.BLOCK_FLUID_ANY) != 0u32 && src_facts.box_count == 0u32 { return .Skip }
+        let rep_sid: u32 = if clearing { 0u32 } else { cat_state_id(mut cat, cfg.quarry_replace) ?? 0u32 }
+        if !clearing && rep_sid != 0u32 && src_sid == rep_sid { return .Skip }
+        if !is_block_removable(mut cat, src_sid, src_facts) { return .Skip }
+        if (src_facts.flags & marrow.BLOCK_ENTITY) != 0u32 && !cfg.quarry_tile_entities { return .Skip }
+
+        let hard_f: f64 = if src_facts.hardness > 1.0f32 { 1.0f64 + src_facts.hardness.to_f64() * 0.1f64 } else { 1.0f64 }
+        let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * inf_mult * hard_f).to_i64())
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+
+        if has_filter {
+            let ih: u64 = marrow.WorldRead.block_to_item(src_sid)
+            if !filter_matches(mut cat, filter, ih, 0u32) {
+                let srf: i64 = effective_rf(cfg, cfg.builder_rf_per_skipped.to_i64())
+                b.energy -= if srf < rf { srf } else { rf }
+                return .Skip
+            }
+        }
+
+        // Voided materials (stone/cobble/dirt/sand/gravel/netherrack/endstone) need no loot roll.
+        if (src_facts.flags & marrow.BLOCK_ENTITY) == 0u32
+            && is_block_voided(mut cat, src_sid, cd.void_mask, cd.tag_matching) {
+            play_block_sound(b.silent, pos.dim, p, src_sid, true)
+            let _ = marrow.WorldWrite.set_block_flags(pos.dim, p.x, p.y, p.z, rep_sid,
+                marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+            b.energy -= rf
+            b.last_error = ""
+            return .Done
+        }
+
+        // Exact Block.getDrops (normal / Fortune III / Silk Touch I with SuperHarvestingTool)
+        // requires Pillar L GAP-BG2-04 (`WorldWrite.roll_block_loot`). Fail closed without faking loot.
+        return wait_or_skip(mut b, "Blocked: needs roll_block_loot (GAP-BG2-04)")
+    }
+
+    // --- 4. Pump / Clearing Pump ---
+    if ct == .Pump || ct == .PumpClear {
+        if in_builder_3x3(pos, p) { return .Skip }
+        let .Some(bm) = marrow.WorldRead.block_meta(src_sid) else { return .Skip }
+        if (bm.flags & marrow.BLOCK_META_FLUID_SOURCE) == 0u8 || bm.fluid_hash == 0u64 { return .Skip }
+        let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * inf_mult).to_i64())
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        if !insert_fluid_above_below(pos, bm.fluid_hash, 1000i64) {
+            return wait_or_skip(mut b, "No tank or tank full above/below")
+        }
+        // Preserve waterlogged host block when possible.
+        let sname: str = cat_state_name(mut cat, src_sid)
+        let next_sid: u32 = if sname.contains("waterlogged=true") {
+            let dry: str = sname.replace("waterlogged=true", "waterlogged=false")
+            cat_state_id(mut cat, dry) ?? 0u32
+        } else if ct == .PumpClear {
+            0u32
+        } else {
+            cat_state_id(mut cat, cfg.quarry_replace) ?? 0u32
+        }
+        marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, next_sid)
+        b.energy -= rf
+        b.last_error = ""
+        return .Done
+    }
+
+    // --- 5. Place Liquid (CARD_PUMP_LIQUID) ---
+    if ct == .Liquid {
+        let is_empty_or_rep: bool = is_air_state(src_sid)
+            || ((src_facts.flags & marrow.BLOCK_REPLACEABLE) != 0u32 && (src_facts.flags & marrow.BLOCK_FLUID_SOURCE) == 0u32)
+            || is_support_state(mut cat, src_sid)
+        if !is_empty_or_rep { return .Skip }
+        let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * inf_mult).to_i64())
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        let .Some(fh) = extract_fluid_above_below(pos, 1000i64) else {
+            return wait_or_skip(mut b, "No liquid tank above/below")
+        }
+        let h_water: u64 = id_hash("minecraft:water")
+        let h_lava: u64 = id_hash("minecraft:lava")
+        if fh == h_water {
+            if pos.dim == -1i32 {
+                // Nether water vaporization (custom-dim WATER_EVAPORATES awaits GAP-BG2-04).
+                if !b.silent {
+                    let vp: marrow.Vec3d = marrow.Vec3d { x: p.x.to_f64() + 0.5f64, y: p.y.to_f64() + 0.5f64, z: p.z.to_f64() + 0.5f64 }
+                    marrow.WorldWrite.play_sound(id_hash(SND_FIZZ_FULL), 0u64, pos.dim, vp, 0.5f32, 2.0f32, 0u16)
+                }
+            } else if cat_state_id(mut cat, "minecraft:water[level=0]") is .Some(ws) {
+                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ws)
+            } else if cat_state_id(mut cat, "minecraft:water") is .Some(ws2) {
+                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ws2)
+            }
+            b.energy -= rf
+            b.last_error = ""
+            return .Done
+        }
+        if fh == h_lava {
+            if cat_state_id(mut cat, "minecraft:lava[level=0]") is .Some(ls) {
+                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ls)
+            } else if cat_state_id(mut cat, "minecraft:lava") is .Some(ls2) {
+                marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, ls2)
+            }
+            b.energy -= rf
+            b.last_error = ""
+            return .Done
+        }
+        // Refund unsupported modded fluid cleanly (zero void!) pending GAP-RFTB-05 `fluid_to_block`.
+        let _ = insert_fluid_above_below(pos, fh, 1000i64)
+        return wait_or_skip(mut b, "Modded fluid needs fluid_to_block (GAP-RFTB-05)")
+    }
+
+    .Skip
+}
+
+priv fn move_entities_at(
+    cfg: RftbConfig,
+    mut b: BuilderState,
+    src_dim: i32,
+    sp: Pos3,
+    dst_dim: i32,
+    dp: Pos3,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let inf_mult: f64 = (4.0f64 - infuse_factor(b.infuse)) / 4.0f64
+    let dim_mult: f64 = if src_dim != dst_dim { cfg.dimension_cost_factor } else { 1.0f64 }
+    let rf_ent: i64 = effective_rf(cfg, (cfg.builder_rf_per_entity.to_f64() * dim_mult * inf_mult).to_i64())
+    let rf_pl: i64 = effective_rf(cfg, (cfg.builder_rf_per_player.to_f64() * dim_mult * inf_mult).to_i64())
+    let ebuf: [ai.EntityId; 32] = [ai.EntityId.null(); 32]
+    let en: u32 = marrow.WorldRead.entity_query_box(
+        src_dim,
+        marrow.Vec3d { x: sp.x.to_f64() - 0.1f64, y: sp.y.to_f64() - 0.1f64, z: sp.z.to_f64() - 0.1f64 },
+        marrow.Vec3d { x: sp.x.to_f64() + 1.1f64, y: sp.y.to_f64() + 1.1f64, z: sp.z.to_f64() + 1.1f64 },
+        mut ebuf,
+    )
+    let lim: u64 = if en.to_u64() > 32u64 { 32u64 } else { en.to_u64() }
+    let i: u64 = 0u64
+    while i < lim {
+        let eid: ai.EntityId = ebuf[i]
+        i += 1u64
+        let .Some(ei) = marrow.WorldRead.entity_get(eid) else { continue }
+        let is_pl: bool = match marrow.WorldRead.entity_details(eid) {
+            .Some(ed) => (ed.flags & marrow.ED_FLAG_IS_PLAYER) != 0u32,
+            .None => false,
+        }
+        let need: i64 = if is_pl { rf_pl } else { rf_ent }
+        if b.energy < need { return }
+        let nx: f64 = dp.x.to_f64() + (ei.pos.x - sp.x.to_f64())
+        let ny: f64 = dp.y.to_f64() + (ei.pos.y - sp.y.to_f64())
+        let nz: f64 = dp.z.to_f64() + (ei.pos.z - sp.z.to_f64())
+        if is_pl {
+            let pid: u32 = (eid.bits & 0xFFFF_FFFFu64).to_u32()
+            if marrow.WorldWrite.player_teleport(pid, dst_dim, marrow.Vec3d { x: nx, y: ny, z: nz }, ei.yaw, ei.pitch) {
+                b.energy -= need
+            }
+        } else if src_dim == dst_dim {
+            if marrow.WorldWrite.entity_set_pose(eid, nx, ny, nz, ei.yaw, ei.pitch) {
+                b.energy -= need
+            }
+        } else {
+            // Cross-dim non-player entity teleport awaits GAP-RFTB-04 (`WorldWrite.entity_teleport`).
+            b.last_error = "Cross-dim entity needs GAP-RFTB-04"
+        }
+    }
+}
+
+priv fn rotate_state_id(mut cat: BlockCatalog, sid: u32, rot: RotateMode) -> u32 needs { marrow.WorldRead } {
+    if sid == 0u32 || rot == .Rot0 { return sid }
+    let nm: str = cat_state_name(mut cat, sid)
+    if nm.is_empty() { return sid }
+    let rnm: str = rotate_state_name_basic(nm, rot)
+    cat_state_id(mut cat, rnm) ?? sid
+}
+
+@budget(max_heap_allocs: 0)
+priv fn inverse_rot(rot: RotateMode) -> RotateMode {
+    match rot {
+        .Rot90 => .Rot270,
+        .Rot270 => .Rot90,
+        _ => rot,
+    }
+}
+
+priv fn step_chamber_block(
+    cfg: RftbConfig,
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mut b: BuilderState,
+    ch: ChamberChannel,
+    dst_p: Pos3,
+) -> StepRes needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    // Refuse overlapping source/destination boxes on the same dimension (anti-dupe/self-clobber).
+    if ch.dim == pos.dim && boxes_overlap(ch.min_c, ch.max_c, b.min_box, b.max_box) {
+        b.last_error = "Source and target overlap!"
+        return .Wait
+    }
+    if !in_world_bounds(pos.dim, dst_p.x, dst_p.y, dst_p.z) { return .Skip }
+    // Never overwrite the Builder itself or its top/bottom inventory slots.
+    if dst_p.x == pos.x && dst_p.z == pos.z && dst_p.y >= pos.y - 1i32 && dst_p.y <= pos.y + 1i32 {
+        return .Skip
+    }
+
+    let rspan: Pos3 = pos3(b.max_box.x - b.min_box.x + 1i32, b.max_box.y - b.min_box.y + 1i32, b.max_box.z - b.min_box.z + 1i32)
+    let drel: Pos3 = pos3(dst_p.x - b.min_box.x, dst_p.y - b.min_box.y, dst_p.z - b.min_box.z)
+    let srel: Pos3 = rotate_rel_pos(drel, rspan.x, rspan.z, inverse_rot(b.rotate))
+    let src_p: Pos3 = pos3(ch.min_c.x + srel.x, ch.min_c.y + srel.y, ch.min_c.z + srel.z)
+    if !in_world_bounds(ch.dim, src_p.x, src_p.y, src_p.z) { return .Skip }
+    if !owner_may_interact(b, pos.dim, dst_p) || !owner_may_interact(b, ch.dim, src_p) {
+        return wait_or_skip(mut b, "No permission!")
+    }
+
+    let inf_mult: f64 = (4.0f64 - infuse_factor(b.infuse)) / 4.0f64
+    let dim_mult: f64 = if ch.dim != pos.dim { cfg.dimension_cost_factor } else { 1.0f64 }
+    let rf: i64 = effective_rf(cfg, (cfg.builder_rf_per_op.to_f64() * dim_mult * inf_mult).to_i64())
+
+    let s_sid: u32 = marrow.WorldRead.get_block(ch.dim, src_p.x, src_p.y, src_p.z)
+    let d_sid: u32 = marrow.WorldRead.get_block(pos.dim, dst_p.x, dst_p.y, dst_p.z)
+    let s_air: bool = is_air_state(s_sid) || is_support_state(mut cat, s_sid)
+    let d_air: bool = is_air_state(d_sid) || is_support_state(mut cat, d_sid)
+    let s_facts: marrow.BlockFacts = get_block_facts(s_sid)
+    let d_facts: marrow.BlockFacts = get_block_facts(d_sid)
+
+    if b.mode == .Copy {
+        if s_air { return .Skip }
+        if !d_air && (d_facts.flags & marrow.BLOCK_REPLACEABLE) == 0u32 { return .Skip }
+        if (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32 {
+            return wait_or_skip(mut b, "BE copy needs GAP-BG2-01")
+        }
+        if !is_block_removable(mut cat, s_sid, s_facts) { return .Skip }
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        let ih: u64 = marrow.WorldRead.block_to_item(s_sid)
+        if ih == 0u64 { return .Skip }
+        let empty_f: FilterData = FilterData.default()
+        if take_placeable_above_below(mut cat, pos, ih, false, empty_f).is_none() {
+            return wait_or_skip(mut b, "Missing block in chest above/below")
+        }
+        let psid: u32 = rotate_state_id(mut cat, s_sid, b.rotate)
+        marrow.WorldWrite.set_block(pos.dim, dst_p.x, dst_p.y, dst_p.z, psid)
+        b.energy -= rf
+        b.last_error = ""
+        play_block_sound(b.silent, pos.dim, dst_p, psid, false)
+        return .Done
+    }
+
+    if b.mode == .Move {
+        if b.entity_mode { move_entities_at(cfg, mut b, ch.dim, src_p, pos.dim, dst_p) }
+        if s_air { return .Skip }
+        if !d_air && (d_facts.flags & marrow.BLOCK_REPLACEABLE) == 0u32 {
+            return wait_or_skip(mut b, "Destination obstructed!")
+        }
+        if (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32 {
+            if cfg.te_mode == .Forbidden { return .Skip }
+            return wait_or_skip(mut b, "BE move needs GAP-BG2-01")
+        }
+        if !is_block_removable(mut cat, s_sid, s_facts) { return .Skip }
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        let psid: u32 = rotate_state_id(mut cat, s_sid, b.rotate)
+        let _ = marrow.WorldWrite.set_block_flags(ch.dim, src_p.x, src_p.y, src_p.z, 0u32,
+            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+        marrow.WorldWrite.set_block(pos.dim, dst_p.x, dst_p.y, dst_p.z, psid)
+        b.energy -= rf
+        b.last_error = ""
+        play_block_sound(b.silent, pos.dim, dst_p, psid, false)
+        return .Done
+    }
+
+    if b.mode == .Back {
+        if b.entity_mode { move_entities_at(cfg, mut b, pos.dim, dst_p, ch.dim, src_p) }
+        if d_air { return .Skip }
+        if !s_air && (s_facts.flags & marrow.BLOCK_REPLACEABLE) == 0u32 {
+            return wait_or_skip(mut b, "Chamber obstructed!")
+        }
+        if (d_facts.flags & marrow.BLOCK_ENTITY) != 0u32 {
+            if cfg.te_mode == .Forbidden { return .Skip }
+            return wait_or_skip(mut b, "BE move needs GAP-BG2-01")
+        }
+        if !is_block_removable(mut cat, d_sid, d_facts) { return .Skip }
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        let psid: u32 = rotate_state_id(mut cat, d_sid, inverse_rot(b.rotate))
+        let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, 0u32,
+            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+        marrow.WorldWrite.set_block(ch.dim, src_p.x, src_p.y, src_p.z, psid)
+        b.energy -= rf
+        b.last_error = ""
+        play_block_sound(b.silent, ch.dim, src_p, psid, false)
+        return .Done
+    }
+
+    if b.mode == .Swap {
+        if b.entity_mode {
+            move_entities_at(cfg, mut b, ch.dim, src_p, pos.dim, dst_p)
+            move_entities_at(cfg, mut b, pos.dim, dst_p, ch.dim, src_p)
+        }
+        if s_air && d_air { return .Skip }
+        if (!s_air && (s_facts.flags & marrow.BLOCK_ENTITY) != 0u32)
+            || (!d_air && (d_facts.flags & marrow.BLOCK_ENTITY) != 0u32) {
+            if cfg.te_mode == .Forbidden { return .Skip }
+            return wait_or_skip(mut b, "BE swap needs GAP-BG2-01")
+        }
+        if (!s_air && !is_block_removable(mut cat, s_sid, s_facts))
+            || (!d_air && !is_block_removable(mut cat, d_sid, d_facts)) {
+            return .Skip
+        }
+        if b.energy < rf { b.last_error = "Not enough energy!"; return .Wait }
+        let new_d: u32 = if s_air { 0u32 } else { rotate_state_id(mut cat, s_sid, b.rotate) }
+        let new_s: u32 = if d_air { 0u32 } else { rotate_state_id(mut cat, d_sid, inverse_rot(b.rotate)) }
+        let fl: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS
+        let _ = marrow.WorldWrite.set_block_flags(ch.dim, src_p.x, src_p.y, src_p.z, new_s, fl)
+        let _ = marrow.WorldWrite.set_block_flags(pos.dim, dst_p.x, dst_p.y, dst_p.z, new_d, fl)
+        b.energy -= rf
+        b.last_error = ""
+        return .Done
+    }
+
+    .Skip
+}
+
+priv fn tick_collect_mode(
+    cfg: RftbConfig,
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mut b: BuilderState,
+    has_filter: bool,
+    filter: FilterData,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    b.collect_counter -= 1i32
+    if b.collect_counter > 0i32 { return }
+    b.collect_counter = clamp_i32(cfg.collect_timer, 1i32, 1200i32)
+    if !b.loop_mode { b.has_scan = false }
+
+    let inf_mult: f64 = (4.0f64 - infuse_factor(b.infuse)) / 4.0f64
+    let area: f64 = box_volume(b.min_box, b.max_box).to_f64()
+    let sweep_rf: i64 = effective_rf(cfg, (cfg.collect_rf_per_tick_area * area * inf_mult).to_i64() * cfg.collect_timer.to_i64())
+    if b.energy < sweep_rf { b.last_error = "Not enough energy!"; return }
+    b.energy -= sweep_rf
+
+    let ebuf: [ai.EntityId; 128] = [ai.EntityId.null(); 128]
+    let en: u32 = marrow.WorldRead.entity_query_box(
+        pos.dim,
+        marrow.Vec3d { x: b.min_box.x.to_f64() - 0.8f64, y: b.min_box.y.to_f64() - 0.8f64, z: b.min_box.z.to_f64() - 0.8f64 },
+        marrow.Vec3d { x: b.max_box.x.to_f64() + 1.8f64, y: b.max_box.y.to_f64() + 1.8f64, z: b.max_box.z.to_f64() + 1.8f64 },
+        mut ebuf,
+    )
+    let lim: u64 = if en.to_u64() > 128u64 { 128u64 } else { en.to_u64() }
+    let h_bottle: u64 = id_hash("minecraft:experience_bottle")
+    let i: u64 = 0u64
+    while i < lim {
+        let eid: ai.EntityId = ebuf[i]
+        i += 1u64
+        // Check XP orb first.
+        if marrow.WorldRead.xp_orb_get(eid) is .Some(xo) {
+            if xo.value > 0i32 && xo.count > 0i32 {
+                let total_xp: i32 = clamp_i64(xo.value.to_i64() * xo.count.to_i64(), 0i64, 100_000i64).to_i32()
+                let xrf: i64 = effective_rf(cfg, (cfg.collect_rf_per_xp * inf_mult * total_xp.to_f64()).to_i64())
+                if b.energy < xrf { b.last_error = "Not enough energy!"; return }
+                let next_xp: i32 = b.collect_xp + total_xp
+                let bottles: u32 = (next_xp / 7i32).to_u32()
+                if bottles > 0u32 {
+                    let rem_sim: u32 = insert_above_below(pos, h_bottle, 0u32, bottles, true)
+                    if rem_sim > 0u32 {
+                        b.last_error = "Output full for XP bottles"
+                        continue
+                    }
+                    if marrow.WorldWrite.entity_despawn(eid) {
+                        let rem: u32 = insert_above_below(pos, h_bottle, 0u32, bottles, false)
+                        if rem > 0u32 {
+                            b.overflow.push(SavedStack { item_hash: h_bottle, count: rem, meta_id: 0u32, mcp1: Vec.new<u8>() })
+                        }
+                        b.collect_xp = next_xp % 7i32
+                        b.energy -= xrf
+                        b.last_error = ""
+                    }
+                } else if marrow.WorldWrite.entity_despawn(eid) {
+                    b.collect_xp = next_xp
+                    b.energy -= xrf
+                    b.last_error = ""
+                }
+            }
+            continue
+        }
+        // Check ItemEntity.
+        let ish: marrow.StackHandle = marrow.WorldRead.entity_item(eid, 0u8)
+        if !marrow.stack_handle_is_empty(ish) && ish.amount > 0i64 {
+            // Confirm non-living (so we don't inspect a mob's held item!).
+            let is_living: bool = match marrow.WorldRead.entity_details(eid) {
+                .Some(ed) => (ed.flags & marrow.ED_FLAG_LIVING) != 0u32,
+                .None => false,
+            }
+            if is_living { continue }
+            let mid: u32 = stack_meta_id(ish)
+            if has_filter && !filter_matches(mut cat, filter, ish.key.bits, mid) { continue }
+            let cnt: u32 = clamp_i64(ish.amount, 1i64, 64i64).to_u32()
+            let rem_sim: u32 = insert_above_below(pos, ish.key.bits, mid, cnt, true)
+            let can_fit: u32 = cnt - rem_sim
+            if can_fit == 0u32 { b.last_error = "Output full!"; continue }
+            let irf: i64 = effective_rf(cfg, (cfg.collect_rf_per_item.to_f64() * inf_mult * can_fit.to_f64()).to_i64())
+            if b.energy < irf { b.last_error = "Not enough energy!"; return }
+            let taken: marrow.StackHandle = marrow.WorldWrite.entity_item_take(eid, can_fit)
+            if !marrow.stack_handle_is_empty(taken) && taken.amount > 0i64 {
+                let tcnt: u32 = taken.amount.to_u32()
+                let tmid: u32 = stack_meta_id(taken)
+                let rem: u32 = insert_above_below(pos, taken.key.bits, tmid, tcnt, false)
+                if rem > 0u32 {
+                    let ov: SavedStack = saved_from_live(taken)
+                    ov.count = rem
+                    b.overflow.push(move ov)
+                }
+                b.energy -= irf
+                b.last_error = ""
+            }
+        }
+    }
+}
+
+/// Runs one server tick for a single Builder at `pos`. Returns `true` if state changed.
+pub fn tick_builder(
+    cfg: RftbConfig,
+    chambers: Map<i32, ChamberChannel>,
+    scans: Map<i32, ScanData>,
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mut b: BuilderState,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let power: u8 = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+    let enabled: bool = redstone_enabled(b.rs_mode, power)
+    if builder_is_idle_fast(b, enabled) { return false }
+
+    let changed: bool = false
+    if enabled != b.was_enabled {
+        b.was_enabled = enabled
+        changed = true
+        if enabled && (b.loop_mode || !b.has_scan) {
+            builder_restart(cfg, chambers, pos, mut b)
+        }
+    }
+    if !enabled {
+        builder_release_chunk(pos, mut b)
+        return changed
+    }
+
+    // Flush any buffered overflow items before performing new work.
+    if !flush_overflow(pos, mut b) {
+        b.last_error = "Output inventory full!"
+        return true
+    }
+
+    let ct: CardType = card_type_of(b.slot_card.item_hash)
+    if ct == .None {
+        builder_release_chunk(pos, mut b)
+        return changed
+    }
+    if !b.box_valid {
+        builder_restart(cfg, chambers, pos, mut b)
+        if !b.box_valid { return true }
+    }
+    if !b.has_scan {
+        if b.loop_mode {
+            builder_restart(cfg, chambers, pos, mut b)
+        } else {
+            builder_release_chunk(pos, mut b)
+            return changed
+        }
+    }
+
+    let has_filter: bool = !b.slot_filter.is_empty() && is_filter_module_hash(b.slot_filter.item_hash)
+    let filter: FilterData = if has_filter { read_filter_saved(b.slot_filter) } else { FilterData.default() }
+    let cd: ShapeCardData = read_shape_card_saved(b.slot_card)
+
+    if ct == .Space && b.mode == .Collect {
+        tick_collect_mode(cfg, mut cat, pos, mut b, has_filter, filter)
+        return true
+    }
+
+    if ct != .Space && !cfg.shape_card_allowed {
+        b.last_error = "Shape cards disabled in config!"
+        return true
+    }
+
+    let inf: f64 = infuse_factor(b.infuse)
+    let ops_budget: i32 = clamp_i32(
+        cfg.quarry_base_speed + (cfg.quarry_infusion_speed.to_f64() * inf).to_i32(),
+        1i32,
+        128i32,
+    )
+    let ops_done: i32 = 0i32
+    let skips: u32 = 0u32
+    let top_down: bool = card_top_down(ct)
+    let dim: Pos3 = clamp_shape_dim(cd.dim, cfg.max_builder_dim)
+    let off: Pos3 = clamp_shape_offset(cd.offset, cfg.max_builder_offset)
+
+    while b.has_scan && ops_done < ops_budget && skips < MAX_SKIP_PER_TICK {
+        let cur: Pos3 = b.scan
+        if card_is_quarry(ct) || ct == .Void || ct == .Pump || ct == .PumpClear {
+            builder_update_forced_chunk(cfg, pos, mut b, cur)
+        }
+        let res: StepRes = if ct == .Space {
+            let .Some(ch) = chambers.lookup(cd.channel) else {
+                b.last_error = "Space card not linked!"
+                b.has_scan = false
+                break
+            }
+            step_chamber_block(cfg, mut cat, pos, mut b, ch, cur)
+        } else {
+            let ev: ShapeEval = eval_shape_card(cd, scans, pos.xyz(), dim, off, cur.x, cur.y, cur.z)
+            if !ev.hit {
+                .Skip
+            } else {
+                step_shaped_block(cfg, scans, mut cat, pos, mut b, ct, cd, has_filter, filter, cur, ev)
+            }
+        }
+        match res {
+            .Wait => { changed = true; break },
+            .Done => {
+                ops_done += 1i32
+                b.done_count += 1u64
+                changed = true
+            },
+            .Skip => {
+                skips += 1u32
+                b.done_count += 1u64
+                changed = true
+            },
+        }
+        match next_box_pos(cur, b.min_box, b.max_box, top_down) {
+            .Some(np) => { b.scan = np },
+            .None => {
+                if b.loop_mode {
+                    b.scan = start_box_pos(b.min_box, b.max_box, top_down)
+                    b.done_count = 0u64
+                } else {
+                    b.has_scan = false
+                    builder_release_chunk(pos, mut b)
+                }
+                break
+            },
+        }
+    }
+    changed
+}

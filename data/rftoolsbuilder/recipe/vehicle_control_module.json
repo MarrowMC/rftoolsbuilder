@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "rftoolsbuilder:vehicle_card",
+    "p": "minecraft:paper",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    " C ",
+    "rpr",
+    " r "
+  ],
+  "result": {
+    "id": "rftoolsbuilder:vehicle_control_module"
+  }
+}

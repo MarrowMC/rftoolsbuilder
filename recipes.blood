@@ -1,0 +1,291 @@
+namespace rftoolsbuilder
+
+// Pure-Blood `.CraftEval` evaluator for all 17 upstream `mcjtylib:copy_components`
+// shaped recipes (14 Shape Card upgrades/conversions + 3 Shield Projector tier
+// upgrades). Every recipe copies the center `M` ingredient's `meta_id` (preserving
+// 100% of `MCP1` shape/dimension/offset/voiding/shield/energy/infusion data) and
+// returns empty `minecraft:bucket` remainders for water/lava buckets.
+
+/// One cell of a 3x3 crafting grid passed to `eval_copy_recipe`.
+@derive(Copy, Eq)
+pub struct CraftCell {
+    /// Canonical item `xxh64` (`0` when empty).
+    pub item_hash: u64
+    /// Live `meta_id`.
+    pub meta_id: u32
+}
+
+/// Result of matching one of the 17 component-preserving recipes.
+@derive(Copy, Eq)
+pub struct CopyCraftMatch {
+    /// Output item `xxh64`.
+    pub out_hash: u64
+    /// Preserved `meta_id` copied from the center `M` slot (slot 4).
+    pub out_meta: u32
+    /// Per-slot remainder item `xxh64` (`0` when consumed with no remainder).
+    pub remainders: [u64; 9]
+}
+
+/// Tag-membership check result supplied by the caller (so pure unit tests need no `Data` service).
+@derive(Copy, Eq)
+pub struct CraftTagFlags {
+    /// Bit `i` set if slot `i` matches `#c:ingots/iron`.
+    pub iron: u16
+    /// Bit `i` set if slot `i` matches `#c:glass_blocks`.
+    pub glass: u16
+    /// Bit `i` set if slot `i` matches `#c:dyes/black`.
+    pub black_dye: u16
+    /// Bit `i` set if slot `i` matches `#rftoolsbuilder:dimensional_shards`.
+    pub shard: u16
+}
+
+/// Builds `CraftTagFlags` using vanilla/standalone IDs only (for pure unit tests and fallback).
+@budget(max_heap_allocs: 0)
+pub fn craft_tag_flags_basic(grid: [CraftCell; 9]) -> CraftTagFlags {
+    let f: CraftTagFlags = CraftTagFlags { iron: 0u16, glass: 0u16, black_dye: 0u16, shard: 0u16 }
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let h: u64 = grid[i].item_hash
+        let bit: u16 = (1u16 << i.to_u16())
+        if h == id_hash("minecraft:iron_ingot") { f.iron = f.iron | bit }
+        if h == id_hash("minecraft:glass") || h == id_hash("minecraft:tinted_glass")
+            || h == id_hash("minecraft:white_stained_glass") || h == id_hash("minecraft:black_stained_glass") {
+            f.glass = f.glass | bit
+        }
+        if h == id_hash("minecraft:black_dye") { f.black_dye = f.black_dye | bit }
+        if is_shard_hash(h) { f.shard = f.shard | bit }
+        i += 1u64
+    }
+    f
+}
+
+/// Builds `CraftTagFlags` combining `Data.tag_has` with canonical standalone IDs.
+pub fn craft_tag_flags_live(grid: [CraftCell; 9]) -> CraftTagFlags needs { marrow.Data } {
+    let f: CraftTagFlags = craft_tag_flags_basic(grid)
+    let t_iron: u64 = id_hash("c:ingots/iron")
+    let t_glass: u64 = id_hash("c:glass_blocks")
+    let t_black: u64 = id_hash("c:dyes/black")
+    let t_shard: u64 = id_hash(TAG_DIMENSIONAL_SHARDS)
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let h: u64 = grid[i].item_hash
+        if h != 0u64 {
+            let rk: resource.ResourceKey = resource.key_from_bits(h)
+            let bit: u16 = (1u16 << i.to_u16())
+            if marrow.Data.tag_has(t_iron, rk) { f.iron = f.iron | bit }
+            if marrow.Data.tag_has(t_glass, rk) { f.glass = f.glass | bit }
+            if marrow.Data.tag_has(t_black, rk) { f.black_dye = f.black_dye | bit }
+            if marrow.Data.tag_has(t_shard, rk) { f.shard = f.shard | bit }
+        }
+        i += 1u64
+    }
+    f
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_bit(mask: u16, idx: u64) -> bool {
+    (mask & (1u16 << idx.to_u16())) != 0u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_all_bit(mask: u16) -> bool {
+    // Slots 0,1,2,3,5,6,7,8 = 0x1EF
+    (mask & 0x01EFu16) == 0x01EFu16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_all_hash(grid: [CraftCell; 9], h: u64) -> bool {
+    grid[0u64].item_hash == h && grid[1u64].item_hash == h && grid[2u64].item_hash == h
+        && grid[3u64].item_hash == h && grid[5u64].item_hash == h
+        && grid[6u64].item_hash == h && grid[7u64].item_hash == h && grid[8u64].item_hash == h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn corners_hash(grid: [CraftCell; 9], h: u64) -> bool {
+    grid[0u64].item_hash == h && grid[2u64].item_hash == h
+        && grid[6u64].item_hash == h && grid[8u64].item_hash == h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn corners_bit(mask: u16) -> bool {
+    // Slots 0,2,6,8 = 0x145
+    (mask & 0x0145u16) == 0x0145u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cross_hash(grid: [CraftCell; 9], h: u64) -> bool {
+    grid[1u64].item_hash == h && grid[3u64].item_hash == h
+        && grid[5u64].item_hash == h && grid[7u64].item_hash == h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_match(out_path: str, meta: u32, rems: [u64; 9]) -> Option<CopyCraftMatch> {
+    .Some(CopyCraftMatch { out_hash: rftb_hash(out_path), out_meta: meta, remainders: rems })
+}
+
+/// Evaluates one of the 17 `rftoolsbuilder:*` `marrow:custom_crafting` recipes on a 3x3 grid.
+/// Returns `.None` if `width != 3 || height != 3` or the grid does not match `recipe_hash`.
+@budget(max_heap_allocs: 0)
+pub fn eval_copy_recipe(
+    recipe_hash: u64,
+    width: u8,
+    height: u8,
+    grid: [CraftCell; 9],
+    tags: CraftTagFlags,
+) -> Option<CopyCraftMatch> {
+    if width != 3u8 || height != 3u8 { return .None }
+    let mid_h: u64 = grid[4u64].item_hash
+    let mid_m: u32 = grid[4u64].meta_id
+    let no_rem: [u64; 9] = [0u64; 9]
+    let red: u64 = id_hash("minecraft:redstone")
+    let dirt: u64 = id_hash("minecraft:dirt")
+    let obs: u64 = id_hash("minecraft:obsidian")
+    let dia: u64 = id_hash("minecraft:diamond")
+    let bkt: u64 = id_hash("minecraft:bucket")
+    let wbkt: u64 = id_hash("minecraft:water_bucket")
+    let lbkt: u64 = id_hash("minecraft:lava_bucket")
+
+    // 1. shape_card_liquid: rWr / iMi / rLr
+    if recipe_hash == rftb_hash("shape_card_liquid") {
+        if mid_h == rftb_hash(ITM_SHAPE_DEF) && corners_hash(grid, red)
+            && grid[1u64].item_hash == wbkt && grid[7u64].item_hash == lbkt
+            && has_bit(tags.iron, 3u64) && has_bit(tags.iron, 5u64) {
+            let rems: [u64; 9] = [0u64; 9]
+            rems[1u64] = bkt
+            rems[7u64] = bkt
+            return mk_match(ITM_SHAPE_LIQUID, mid_m, rems)
+        }
+        return .None
+    }
+    // 2. shape_card_pump: rWr / bMb / rLr
+    if recipe_hash == rftb_hash("shape_card_pump") {
+        if mid_h == rftb_hash(ITM_SHAPE_DEF) && corners_hash(grid, red)
+            && grid[1u64].item_hash == wbkt && grid[7u64].item_hash == lbkt
+            && grid[3u64].item_hash == bkt && grid[5u64].item_hash == bkt {
+            let rems: [u64; 9] = [0u64; 9]
+            rems[1u64] = bkt
+            rems[7u64] = bkt
+            return mk_match(ITM_SHAPE_PUMP, mid_m, rems)
+        }
+        return .None
+    }
+    // 3-4. pump <-> pump_clear
+    if recipe_hash == rftb_hash("shape_card_pump_clear") {
+        if mid_h == rftb_hash(ITM_SHAPE_PUMP) && ring_all_bit(tags.glass) {
+            return mk_match(ITM_SHAPE_PUMP_CLEAR, mid_m, no_rem)
+        }
+        return .None
+    }
+    if recipe_hash == rftb_hash("shape_card_pump_dirt") {
+        if mid_h == rftb_hash(ITM_SHAPE_PUMP_CLEAR) && ring_all_hash(grid, dirt) {
+            return mk_match(ITM_SHAPE_PUMP, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 5. shape_card_quarry: rPr / iMi / rSr
+    if recipe_hash == rftb_hash("shape_card_quarry") {
+        if mid_h == rftb_hash(ITM_SHAPE_DEF) && corners_hash(grid, red)
+            && grid[1u64].item_hash == id_hash("minecraft:diamond_pickaxe")
+            && grid[7u64].item_hash == id_hash("minecraft:diamond_shovel")
+            && has_bit(tags.iron, 3u64) && has_bit(tags.iron, 5u64) {
+            return mk_match(ITM_SHAPE_QUARRY, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 6-7. quarry <-> quarry_clear
+    if recipe_hash == rftb_hash("shape_card_quarry_clear") {
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY) && ring_all_bit(tags.glass) {
+            return mk_match(ITM_SHAPE_QUARRY_CLEAR, mid_m, no_rem)
+        }
+        return .None
+    }
+    if recipe_hash == rftb_hash("shape_card_quarry_dirt") {
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY_CLEAR) && ring_all_hash(grid, dirt) {
+            return mk_match(ITM_SHAPE_QUARRY, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 8. shape_card_quarry_fortune: sns / eMd / srs (mirrored allowed like vanilla shaped)
+    if recipe_hash == rftb_hash("shape_card_quarry_fortune") {
+        let em: u64 = id_hash("minecraft:emerald")
+        let sides_ok: bool = (grid[3u64].item_hash == em && grid[5u64].item_hash == dia)
+            || (grid[3u64].item_hash == dia && grid[5u64].item_hash == em)
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY) && corners_bit(tags.shard)
+            && grid[1u64].item_hash == id_hash("minecraft:ghast_tear")
+            && grid[7u64].item_hash == red && sides_ok {
+            return mk_match(ITM_SHAPE_QUARRY_FORTUNE, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 9-10. quarry_fortune <-> quarry_clear_fortune
+    if recipe_hash == rftb_hash("shape_card_quarry_clear_fortune") {
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY_FORTUNE) && ring_all_bit(tags.glass) {
+            return mk_match(ITM_SHAPE_QUARRY_CLEAR_FORTUNE, mid_m, no_rem)
+        }
+        return .None
+    }
+    if recipe_hash == rftb_hash("shape_card_quarry_fortune_dirt") {
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY_CLEAR_FORTUNE) && ring_all_hash(grid, dirt) {
+            return mk_match(ITM_SHAPE_QUARRY_FORTUNE, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 11. shape_card_quarry_silk: sns / dMd / sds
+    if recipe_hash == rftb_hash("shape_card_quarry_silk") {
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY) && corners_bit(tags.shard)
+            && grid[1u64].item_hash == id_hash("minecraft:nether_star")
+            && grid[3u64].item_hash == dia && grid[5u64].item_hash == dia && grid[7u64].item_hash == dia {
+            return mk_match(ITM_SHAPE_QUARRY_SILK, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 12-13. quarry_silk <-> quarry_clear_silk
+    if recipe_hash == rftb_hash("shape_card_quarry_clear_silk") {
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY_SILK) && ring_all_bit(tags.glass) {
+            return mk_match(ITM_SHAPE_QUARRY_CLEAR_SILK, mid_m, no_rem)
+        }
+        return .None
+    }
+    if recipe_hash == rftb_hash("shape_card_quarry_silk_dirt") {
+        if mid_h == rftb_hash(ITM_SHAPE_QUARRY_CLEAR_SILK) && ring_all_hash(grid, dirt) {
+            return mk_match(ITM_SHAPE_QUARRY_SILK, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 14. shape_card_void: xOx / OMO / xOx
+    if recipe_hash == rftb_hash("shape_card_void") {
+        if mid_h == rftb_hash(ITM_SHAPE_DEF) && corners_bit(tags.black_dye) && cross_hash(grid, obs) {
+            return mk_match(ITM_SHAPE_VOID, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 15. shield_block2: ROR / OMO / ROR
+    if recipe_hash == rftb_hash("shield_block2") {
+        if mid_h == rftb_hash(BLK_SHIELD_1)
+            && corners_hash(grid, id_hash("minecraft:redstone_block"))
+            && cross_hash(grid, obs) {
+            return mk_match(BLK_SHIELD_2, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 16. shield_block3: sOs / OMO / sOs
+    if recipe_hash == rftb_hash("shield_block3") {
+        if mid_h == rftb_hash(BLK_SHIELD_2) && corners_bit(tags.shard) && cross_hash(grid, obs) {
+            return mk_match(BLK_SHIELD_3, mid_m, no_rem)
+        }
+        return .None
+    }
+    // 17. shield_block4: nOs / OMO / sOn (mirrored allowed)
+    if recipe_hash == rftb_hash("shield_block4") {
+        let star: u64 = id_hash("minecraft:nether_star")
+        let d1: bool = grid[0u64].item_hash == star && grid[8u64].item_hash == star
+            && has_bit(tags.shard, 2u64) && has_bit(tags.shard, 6u64)
+        let d2: bool = grid[2u64].item_hash == star && grid[6u64].item_hash == star
+            && has_bit(tags.shard, 0u64) && has_bit(tags.shard, 8u64)
+        if mid_h == rftb_hash(BLK_SHIELD_3) && cross_hash(grid, obs) && (d1 || d2) {
+            return mk_match(BLK_SHIELD_4, mid_m, no_rem)
+        }
+        return .None
+    }
+    .None
+}

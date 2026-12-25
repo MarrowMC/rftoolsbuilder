@@ -1,0 +1,835 @@
+namespace rftoolsbuilder
+
+// Zero-allocation evaluator for all 16 upstream RFToolsBuilder 26.3-10.0.4 shape
+// formulas (`Formulas.java`), plus `ShapeCursor` iteration, corner-selection math,
+// `AnchorMode` box positioning, `RotateMode` transforms, and RLE scan helpers.
+
+/// Precomputed parameters for one primitive (non-Composition, non-Scan) shape.
+/// Fits in registers/stack (~96 bytes) and evaluates with zero heap allocations.
+@derive(Copy)
+pub struct PrimFormula {
+    /// Shape variant.
+    pub kind: ShapeKind
+    /// Inclusive min X.
+    pub x1: i32
+    /// Inclusive min Y.
+    pub y1: i32
+    /// Inclusive min Z.
+    pub z1: i32
+    /// Exclusive max X (`x1 + dx`).
+    pub x2: i32
+    /// Exclusive max Y (`y1 + dy`).
+    pub y2: i32
+    /// Exclusive max Z (`z1 + dz`).
+    pub z2: i32
+    /// Width (`dx`).
+    pub dx: i32
+    /// Height (`dy`).
+    pub dy: i32
+    /// Depth (`dz`).
+    pub dz: i32
+    /// Center X (shifted by `-0.5` for even `dx`, matching upstream).
+    pub cx: f64
+    /// Center Y.
+    pub cy: f64
+    /// Center Z.
+    pub cz: f64
+    /// Ellipsoid/cylinder squared semi-axis X.
+    pub dx2: f64
+    /// Ellipsoid squared semi-axis Y.
+    pub dy2: f64
+    /// Ellipsoid/cylinder squared semi-axis Z.
+    pub dz2: f64
+    /// Average diameter parameter (`davg`).
+    pub davg: i32
+    /// Torus minor radius (or cone `dy + 0.5`).
+    pub r_small: f64
+    /// Torus major radius (or cone `topy`).
+    pub r_big: f64
+}
+
+/// Computes the inclusive minimum corner of a shape card box (matches `ShapeCardItem.getMinCorner`).
+@budget(max_heap_allocs: 0)
+pub fn shape_min_corner(origin: Pos3, dim: Pos3, offset: Pos3) -> Pos3 {
+    Pos3 {
+        x: origin.x - dim.x / 2i32 + offset.x,
+        y: origin.y - dim.y / 2i32 + offset.y,
+        z: origin.z - dim.z / 2i32 + offset.z,
+    }
+}
+
+/// Computes the inclusive maximum corner of a shape card box (`min + dim - 1`).
+@budget(max_heap_allocs: 0)
+pub fn shape_max_corner_incl(origin: Pos3, dim: Pos3, offset: Pos3) -> Pos3 {
+    let mn: Pos3 = shape_min_corner(origin, dim, offset)
+    let dx: i32 = if dim.x < 1i32 { 1i32 } else { dim.x }
+    let dy: i32 = if dim.y < 1i32 { 1i32 } else { dim.y }
+    let dz: i32 = if dim.z < 1i32 { 1i32 } else { dim.z }
+    Pos3 { x: mn.x + dx - 1i32, y: mn.y + dy - 1i32, z: mn.z + dz - 1i32 }
+}
+
+/// Clamps a shape dimension to `1..=max_dim` (and Y to `1..=min(max_dim, 384)`).
+@budget(max_heap_allocs: 0)
+pub fn clamp_shape_dim(dim: Pos3, max_dim: i32) -> Pos3 {
+    let m: i32 = if max_dim < 1i32 { 1i32 } else { max_dim }
+    let my: i32 = if m > 384i32 { 384i32 } else { m }
+    Pos3 {
+        x: clamp_i32(dim.x, 1i32, m),
+        y: clamp_i32(dim.y, 1i32, my),
+        z: clamp_i32(dim.z, 1i32, m),
+    }
+}
+
+/// Clamps a shape offset to `-max_off..=max_off`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_shape_offset(off: Pos3, max_off: i32) -> Pos3 {
+    let m: i32 = if max_off < 0i32 { 0i32 } else { max_off }
+    Pos3 {
+        x: clamp_i32(off.x, -m, m),
+        y: clamp_i32(off.y, -m, m),
+        z: clamp_i32(off.z, -m, m),
+    }
+}
+
+/// Exact integer `ceil((a + b) / 2.0)` without floating-point precision loss.
+@budget(max_heap_allocs: 0)
+priv fn ceil_mid(a: i32, b: i32) -> i32 {
+    let s: i64 = a.to_i64() + b.to_i64()
+    let q: i64 = if s >= 0i64 { (s + 1i64) / 2i64 } else { s / 2i64 }
+    q.to_i32()
+}
+
+/// Exact absolute difference `|a - b| + 1` clamped to `i32`.
+@budget(max_heap_allocs: 0)
+priv fn span_incl(a: i32, b: i32) -> i32 {
+    let d: i64 = if a >= b { a.to_i64() - b.to_i64() } else { b.to_i64() - a.to_i64() }
+    clamp_i64(d + 1i64, 1i64, 100_000i64).to_i32()
+}
+
+/// Computes `(dimension, offset)` from a Builder position and two marked corners
+/// (matches upstream `ShapeCardItem.useOn`, exact integer math so `shape_min_corner` == `min(c1, c2)`).
+@budget(max_heap_allocs: 0)
+pub fn corner_select_to_dim_offset(builder: Pos3, c1: Pos3, c2: Pos3) -> (Pos3, Pos3) {
+    let dim: Pos3 = Pos3 {
+        x: span_incl(c1.x, c2.x),
+        y: span_incl(c1.y, c2.y),
+        z: span_incl(c1.z, c2.z),
+    }
+    let center: Pos3 = Pos3 {
+        x: ceil_mid(c1.x, c2.x),
+        y: ceil_mid(c1.y, c2.y),
+        z: ceil_mid(c1.z, c2.z),
+    }
+    let off: Pos3 = Pos3 {
+        x: center.x - builder.x,
+        y: center.y - builder.y,
+        z: center.z - builder.z,
+    }
+    (dim, off)
+}
+
+/// Precomputes a `PrimFormula` matching upstream `Formulas.java`.
+@budget(max_heap_allocs: 0)
+pub fn prim_formula_setup(kind: ShapeKind, origin: Pos3, dim: Pos3, offset: Pos3) -> PrimFormula {
+    let dx: i32 = if dim.x < 1i32 { 1i32 } else { dim.x }
+    let dy: i32 = if dim.y < 1i32 { 1i32 } else { dim.y }
+    let dz: i32 = if dim.z < 1i32 { 1i32 } else { dim.z }
+    let x1: i32 = origin.x - dx / 2i32 + offset.x
+    let y1: i32 = origin.y - dy / 2i32 + offset.y
+    let z1: i32 = origin.z - dz / 2i32 + offset.z
+    let cx: f64 = (origin.x + offset.x).to_f64() + (if (dx % 2i32) != 0i32 { 0.0f64 } else { -0.5f64 })
+    let cy: f64 = (origin.y + offset.y).to_f64() + (if (dy % 2i32) != 0i32 { 0.0f64 } else { -0.5f64 })
+    let cz: f64 = (origin.z + offset.z).to_f64() + (if (dz % 2i32) != 0i32 { 0.0f64 } else { -0.5f64 })
+
+    let is_cyl: bool = kind == .Cylinder || kind == .CappedCylinder || kind == .Cone
+    let factor: f64 = if is_cyl { 1.7f64 } else { 1.8f64 }
+    let dx2: f64 = ((dx.to_f64() + factor) * (dx.to_f64() + factor)) / 4.0f64
+    let dy2: f64 = ((dy.to_f64() + factor) * (dy.to_f64() + factor)) / 4.0f64
+    let dz2: f64 = ((dz.to_f64() + factor) * (dz.to_f64() + factor)) / 4.0f64
+    let davg: i32 = if is_cyl {
+        ((dx.to_f64() + dz.to_f64() + factor * 2.0f64) / 2.0f64).to_i32()
+    } else {
+        ((dx.to_f64() + dy.to_f64() + dz.to_f64() + factor * 3.0f64) / 3.0f64).to_i32()
+    }
+
+    let r_small: f64 = if kind == .Torus {
+        (dy - 2i32).to_f64() / 2.0f64
+    } else if kind == .Cone {
+        dy.to_f64() + 0.5f64
+    } else {
+        0.0f64
+    }
+    let r_big: f64 = if kind == .Torus {
+        (dx - 2i32).to_f64() / 2.0f64 - r_small
+    } else if kind == .Cone {
+        (origin.y + offset.y + dy / 2i32).to_f64()
+    } else {
+        0.0f64
+    }
+
+    PrimFormula {
+        kind,
+        x1, y1, z1,
+        x2: x1 + dx, y2: y1 + dy, z2: z1 + dz,
+        dx, dy, dz,
+        cx, cy, cz,
+        dx2, dy2, dz2,
+        davg,
+        r_small,
+        r_big,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dist_from_middle(coord: i32, size: i32) -> i32 {
+    let other: i32 = size - 1i32 - coord
+    let m: i32 = if coord < other { coord } else { other }
+    (size - 1i32) / 2i32 - m
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arch_column_top(distance: i32, half_span: i32, rise: i32, springline: i32) -> i32 {
+    let denom: i32 = if half_span < 1i32 { 1i32 } else { half_span }
+    let frac: f64 = distance.to_f64() / denom.to_f64()
+    let rem: f64 = 1.0f64 - frac * frac
+    let sq: f64 = if rem <= 0.0f64 { 0.0f64 } else { std.f64.sqrt(rem) }
+    springline + (rise.to_f64() * sq).to_i32()
+}
+
+/// Evaluates `isInside(x, y, z)` for a primitive shape formula (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn prim_is_inside(f: PrimFormula, x: i32, y: i32, z: i32) -> bool {
+    match f.kind {
+        .Box => x >= f.x1 && x < f.x2 && y >= f.y1 && y < f.y2 && z >= f.z1 && z < f.z2,
+        .Sphere => {
+            let ex: f64 = x.to_f64() - f.cx
+            let ey: f64 = y.to_f64() - f.cy
+            let ez: f64 = z.to_f64() - f.cz
+            let d: f64 = std.f64.sqrt(ex * ex / f.dx2 + ey * ey / f.dy2 + ez * ez / f.dz2)
+            let half: i32 = f.davg / 2i32
+            (d * (half + 1i32).to_f64()).to_i32() <= (half - 1i32)
+        },
+        .TopDome => {
+            if y.to_f64() < f.cy { return false }
+            let ex: f64 = x.to_f64() - f.cx
+            let ey: f64 = y.to_f64() - f.cy
+            let ez: f64 = z.to_f64() - f.cz
+            let d: f64 = std.f64.sqrt(ex * ex / f.dx2 + ey * ey / f.dy2 + ez * ez / f.dz2)
+            let half: i32 = f.davg / 2i32
+            (d * (half + 1i32).to_f64()).to_i32() <= (half - 1i32)
+        },
+        .BottomDome => {
+            if y.to_f64() > f.cy { return false }
+            let ex: f64 = x.to_f64() - f.cx
+            let ey: f64 = y.to_f64() - f.cy
+            let ez: f64 = z.to_f64() - f.cz
+            let d: f64 = std.f64.sqrt(ex * ex / f.dx2 + ey * ey / f.dy2 + ez * ez / f.dz2)
+            let half: i32 = f.davg / 2i32
+            (d * (half + 1i32).to_f64()).to_i32() <= (half - 1i32)
+        },
+        .Cylinder => {
+            let ex: f64 = x.to_f64() - f.cx
+            let ez: f64 = z.to_f64() - f.cz
+            let d: f64 = std.f64.sqrt(ex * ex / f.dx2 + ez * ez / f.dz2)
+            let half: i32 = f.davg / 2i32
+            (d * (half + 1i32).to_f64()).to_i32() <= (half - 1i32)
+        },
+        .CappedCylinder => {
+            if y < f.y1 || y >= f.y2 { return false }
+            let ex: f64 = x.to_f64() - f.cx
+            let ez: f64 = z.to_f64() - f.cz
+            let d: f64 = std.f64.sqrt(ex * ex / f.dx2 + ez * ez / f.dz2)
+            let half: i32 = f.davg / 2i32
+            (d * (half + 1i32).to_f64()).to_i32() <= (half - 1i32)
+        },
+        .Cone => {
+            let ex: f64 = x.to_f64() - f.cx
+            let ez: f64 = z.to_f64() - f.cz
+            let d: f64 = std.f64.sqrt(ex * ex / f.dx2 + ez * ez / f.dz2)
+            let half: i32 = f.davg / 2i32
+            let lhs: f64 = (d * (half + 1i32).to_f64()).to_i32().to_f64()
+            let rhs: f64 = (half - 1i32).to_f64() * (f.r_big - y.to_f64()) / f.r_small
+            lhs <= rhs
+        },
+        .Prism => {
+            if y < f.y1 || y >= f.y2 { return false }
+            let ly: i32 = y - f.y1
+            x >= f.x1 + ly && x < f.x2 - ly && z >= f.z1 + ly && z < f.z2 - ly
+        },
+        .Torus => {
+            let ex: f64 = x.to_f64() - f.cx
+            let ey: f64 = y.to_f64() - f.cy
+            let ez: f64 = z.to_f64() - f.cz
+            let rr: f64 = f.r_big - std.f64.sqrt(ex * ex + ez * ez)
+            let val: f64 = rr * rr + ey * ey - f.r_small * f.r_small
+            val < 0.0f64
+        },
+        .Heart => {
+            let xx: f64 = (x.to_f64() - f.cx) * 2.6f64 / f.dx.to_f64() + 0.1f64
+            let zz: f64 = (y.to_f64() - f.cy) * 2.4f64 / f.dy.to_f64() + 0.2f64
+            let yy: f64 = (z.to_f64() - f.cz) * 1.6f64 / f.dz.to_f64() + 0.1f64
+            let a: f64 = xx * xx + 2.25f64 * yy * yy + zz * zz - 1.0f64
+            let z3: f64 = zz * zz * zz
+            let val: f64 = a * a * a - xx * xx * z3 - (9.0f64 / 80.0f64) * yy * yy * z3
+            val < 0.0f64
+        },
+        .Arch => {
+            let lx: i32 = x - f.x1
+            let ly: i32 = y - f.y1
+            let lz: i32 = z - f.z1
+            if lx < 0i32 || lx >= f.dx || ly < 0i32 || ly >= f.dy || lz < 0i32 || lz >= f.dz {
+                return false
+            }
+            let half_span: i32 = if f.dx > 1i32 { (f.dx - 1i32) / 2i32 } else { 0i32 }
+            let half_h: i32 = if f.dy > 1i32 { (f.dy - 1i32) / 2i32 } else { 0i32 }
+            let rise: i32 = if half_span < half_h { half_span } else { half_h }
+            let springline: i32 = f.dy - 1i32 - rise
+            let min_wh: i32 = if f.dx < f.dy { f.dx } else { f.dy }
+            let thick: i32 = if min_wh / 6i32 < 1i32 { 1i32 } else { min_wh / 6i32 }
+            let dist: i32 = dist_from_middle(lx, f.dx)
+            let top_d: i32 = arch_column_top(dist, half_span, rise, springline)
+            if ly > top_d { return false }
+            let edge: i32 = dist + thick
+            if edge > half_span { return true }
+            let top_e: i32 = arch_column_top(edge, half_span, rise, springline)
+            ly + thick > top_e
+        },
+        .GableRoof => {
+            let lx: i32 = x - f.x1
+            let ly: i32 = y - f.y1
+            let lz: i32 = z - f.z1
+            if lx < 0i32 || lx >= f.dx || ly < 0i32 || ly >= f.dy || lz < 0i32 || lz >= f.dz {
+                return false
+            }
+            let rx: i32 = f.dx - 1i32 - lx
+            let run: i32 = if lx < rx { lx } else { rx }
+            let half_span: i32 = (f.dx - 1i32) / 2i32
+            ly.to_i64() * half_span.to_i64() <= run.to_i64() * (f.dy - 1i32).to_i64()
+        },
+        .HexagonalPrism => {
+            let lx: i32 = x - f.x1
+            let ly: i32 = y - f.y1
+            let lz: i32 = z - f.z1
+            if lx < 0i32 || lx >= f.dx || ly < 0i32 || ly >= f.dy || lz < 0i32 || lz >= f.dz {
+                return false
+            }
+            let hw: i64 = ((f.dx - 1i32) / 2i32).to_i64()
+            let hd: i64 = ((f.dz - 1i32) / 2i32).to_i64()
+            let ddx: i64 = dist_from_middle(lx, f.dx).to_i64()
+            let ddz: i64 = dist_from_middle(lz, f.dz).to_i64()
+            ddx * hd <= 2i64 * (hd - ddz) * hw
+        },
+        .Wedge => {
+            let lx: i32 = x - f.x1
+            let ly: i32 = y - f.y1
+            let lz: i32 = z - f.z1
+            if lx < 0i32 || lx >= f.dx || ly < 0i32 || ly >= f.dy || lz < 0i32 || lz >= f.dz {
+                return false
+            }
+            ly.to_i64() * (f.dx - 1i32).to_i64() <= lx.to_i64() * (f.dy - 1i32).to_i64()
+        },
+        .Composition => false,
+        .Scan => false,
+    }
+}
+
+/// Evaluates `isBorder(x, y, z)` for a primitive shape formula (zero heap allocations).
+/// Note: for `Cylinder`, `y` is intentionally unbounded in `prim_is_inside` so top/bottom stay open,
+/// matching upstream `FormulaCylinder` vs `FormulaCappedCylinder`.
+@budget(max_heap_allocs: 0)
+pub fn prim_is_border(f: PrimFormula, x: i32, y: i32, z: i32) -> bool {
+    if f.kind == .Box {
+        if x < f.x1 || x >= f.x2 || y < f.y1 || y >= f.y2 || z < f.z1 || z >= f.z2 {
+            return false
+        }
+        return x == f.x1 || x == f.x2 - 1i32
+            || y == f.y1 || y == f.y2 - 1i32
+            || z == f.z1 || z == f.z2 - 1i32
+    }
+    if f.kind == .GableRoof {
+        if !prim_is_inside(f, x, y, z) { return false }
+        let half_span: i32 = (f.dx - 1i32) / 2i32
+        if half_span == 0i32 { return y - f.y1 == f.dy - 1i32 }
+        let lx: i32 = x - f.x1
+        let rx: i32 = f.dx - 1i32 - lx
+        let run: i32 = if lx < rx { lx } else { rx }
+        let lower_run: i32 = if run > 1i32 { run - 1i32 } else { 0i32 }
+        return (y - f.y1).to_i64() >= lower_run.to_i64() * (f.dy - 1i32).to_i64() / half_span.to_i64()
+    }
+    if !prim_is_inside(f, x, y, z) { return false }
+    !prim_is_inside(f, x - 1i32, y, z)
+        || !prim_is_inside(f, x + 1i32, y, z)
+        || !prim_is_inside(f, x, y, z - 1i32)
+        || !prim_is_inside(f, x, y, z + 1i32)
+        || !prim_is_inside(f, x, y - 1i32, z)
+        || !prim_is_inside(f, x, y + 1i32, z)
+}
+
+/// Evaluates whether `(x, y, z)` (already inside the outer bounding box) belongs to `f` given `solid`.
+@budget(max_heap_allocs: 0)
+pub fn prim_contains(f: PrimFormula, solid: bool, x: i32, y: i32, z: i32) -> bool {
+    if x < f.x1 || x >= f.x2 || y < f.y1 || y >= f.y2 || z < f.z1 || z >= f.z2 {
+        return false
+    }
+    if solid { prim_is_inside(f, x, y, z) } else { prim_is_border(f, x, y, z) }
+}
+
+/// Transforms a dimension vector by `ShapeRot` (matches `ShapeRotation.transformDimension`).
+@budget(max_heap_allocs: 0)
+pub fn shape_rot_dim(r: ShapeRot, d: Pos3) -> Pos3 {
+    match r {
+        .None => d,
+        .X => Pos3 { x: d.x, y: d.z, z: d.y },
+        .Y => Pos3 { x: d.z, y: d.y, z: d.x },
+        .Z => Pos3 { x: d.y, y: d.x, z: d.z },
+    }
+}
+
+/// Looks up a single RLE byte at linear index `target` (`0` = air, `1..=254` = `palette[v-1]`).
+/// Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rle_get(rle: [u8], target: u64) -> u8 {
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = rle.len()
+    while i + 1u64 < n {
+        let cnt: u64 = rle[i].to_u64()
+        let val: u8 = rle[i + 1u64]
+        if target < pos + cnt {
+            return if val == 255u8 { 0u8 } else { val }
+        }
+        pos += cnt
+        i += 2u64
+    }
+    0u8
+}
+
+/// Result of evaluating a `ShapeCardData` at one world coordinate.
+@derive(Copy, Eq)
+pub struct ShapeEval {
+    /// `true` when the voxel is part of the shape.
+    pub hit: bool
+    /// Optional ghost material item `xxh64` (from `Composition` child or card; `0` = any).
+    pub ghost_item_hash: u64
+    /// Optional `ScanData` ID (`0` when not from a scan).
+    pub scan_id: i32
+    /// 1-based palette index inside `scan_id` (`0` when none).
+    pub scan_pal_1: u8
+}
+
+/// Evaluates `scan` at world coordinate `(x, y, z)` for a box placed at `origin + offset`.
+@budget(max_heap_allocs: 0)
+pub fn scan_sample(scan: ScanData, origin: Pos3, dim: Pos3, offset: Pos3, x: i32, y: i32, z: i32) -> u8 {
+    let dx: i32 = scan.dim.x
+    let dy: i32 = scan.dim.y
+    let dz: i32 = scan.dim.z
+    if dx <= 0i32 || dy <= 0i32 || dz <= 0i32 { return 0u8 }
+    let mn: Pos3 = shape_min_corner(origin, dim, offset)
+    let lx: i32 = x - mn.x
+    let ly: i32 = y - mn.y
+    let lz: i32 = z - mn.z
+    if lx < 0i32 || lx >= dx || ly < 0i32 || ly >= dy || lz < 0i32 || lz >= dz {
+        return 0u8
+    }
+    let idx: u64 = lx.to_u64() * dy.to_u64() * dz.to_u64() + lz.to_u64() * dy.to_u64() + ly.to_u64()
+    let v: u8 = rle_get(scan.rle.view_of(), idx)
+    if v == 0u8 || (v.to_u64() - 1u64) >= scan.palette.len() { 0u8 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_comp_inside(
+    card: ShapeCardData,
+    scans: Map<i32, ScanData>,
+    origin: Pos3,
+    offset: Pos3,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> ShapeEval {
+    let rx: i32 = wx - origin.x
+    let ry: i32 = wy - origin.y
+    let rz: i32 = wz - origin.z
+    let ok: bool = false
+    let ghost: u64 = 0u64
+    let sid: i32 = 0i32
+    let spal: u8 = 0u8
+
+    let i: u64 = 0u64
+    while i < card.children.len() {
+        let ch: ShapeChild = card.children[i]
+        i += 1u64
+        if ch.shape == .Composition { continue }
+        let cdim: Pos3 = clamp_shape_dim(ch.dim, 512i32)
+        let o: Pos3 = Pos3 {
+            x: ch.offset.x + offset.x,
+            y: ch.offset.y + offset.y,
+            z: ch.offset.z + offset.z,
+        }
+        let tdim: Pos3 = shape_rot_dim(ch.modifier.rot, cdim)
+        let p1x: i32 = o.x - tdim.x / 2i32
+        let p1y: i32 = o.y - tdim.y / 2i32
+        let p1z: i32 = o.z - tdim.z / 2i32
+        let p2x: i32 = p1x + tdim.x
+        let p2y: i32 = p1y + tdim.y
+        let p2z: i32 = p1z + tdim.z
+
+        let inside: bool = false
+        let c_sid: i32 = 0i32
+        let c_pal: u8 = 0u8
+        if rx >= p1x && rx < p2x && ry >= p1y && ry < p2y && rz >= p1z && rz < p2z {
+            let tx: i32 = rx
+            let ty: i32 = ry
+            let tz: i32 = rz
+            match ch.modifier.rot {
+                .X => {
+                    ty = (rz - o.z) + o.y
+                    tz = (ry - o.y) + o.z
+                },
+                .Y => {
+                    tx = (rz - o.z) + o.x
+                    tz = (rx - o.x) + o.z
+                },
+                .Z => {
+                    tx = (ry - o.y) + o.x
+                    ty = (rx - o.x) + o.y
+                },
+                .None => {},
+            }
+            if ch.modifier.flip_y {
+                ty = p1y + p2y - 1i32 - ty
+            }
+            let qx: i32 = tx + origin.x
+            let qy: i32 = ty + origin.y
+            let qz: i32 = tz + origin.z
+            if ch.shape == .Scan {
+                if ch.scan_id > 0i32 {
+                    if scans.get_view(ch.scan_id) is .Some(sc) {
+                        let pv: u8 = scan_sample(sc, origin, cdim, o, qx, qy, qz)
+                        if pv > 0u8 {
+                            inside = true
+                            c_sid = ch.scan_id
+                            c_pal = pv
+                        }
+                    }
+                }
+            } else {
+                let pf: PrimFormula = prim_formula_setup(ch.shape, origin, cdim, o)
+                inside = prim_contains(pf, ch.solid, qx, qy, qz)
+            }
+        }
+
+        match ch.modifier.op {
+            .Union => {
+                if inside {
+                    ok = true
+                    ghost = ch.ghost_item_hash
+                    if ghost == 0u64 {
+                        sid = c_sid
+                        spal = c_pal
+                    } else {
+                        sid = 0i32
+                        spal = 0u8
+                    }
+                }
+            },
+            .Subtract => {
+                if inside {
+                    ok = false
+                    ghost = 0u64
+                    sid = 0i32
+                    spal = 0u8
+                }
+            },
+            .Intersect => {
+                if inside && ok {
+                    if ghost == 0u64 && sid == 0i32 {
+                        ghost = ch.ghost_item_hash
+                        sid = c_sid
+                        spal = c_pal
+                    }
+                } else {
+                    ok = false
+                    ghost = 0u64
+                    sid = 0i32
+                    spal = 0u8
+                }
+            },
+        }
+    }
+    ShapeEval { hit: ok, ghost_item_hash: ghost, scan_id: sid, scan_pal_1: spal }
+}
+
+/// Evaluates any `ShapeCardData` (including `Composition` and `Scan`) at `(x, y, z)` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn eval_shape_card(
+    card: ShapeCardData,
+    scans: Map<i32, ScanData>,
+    origin: Pos3,
+    dim: Pos3,
+    offset: Pos3,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> ShapeEval {
+    if card.shape == .Scan {
+        if card.scan_id <= 0i32 {
+            return ShapeEval { hit: false, ghost_item_hash: 0u64, scan_id: 0i32, scan_pal_1: 0u8 }
+        }
+        let .Some(sc) = scans.get_view(card.scan_id) else {
+            return ShapeEval { hit: false, ghost_item_hash: 0u64, scan_id: 0i32, scan_pal_1: 0u8 }
+        }
+        let pv: u8 = scan_sample(sc, origin, dim, offset, x, y, z)
+        if pv == 0u8 {
+            return ShapeEval { hit: false, ghost_item_hash: 0u64, scan_id: 0i32, scan_pal_1: 0u8 }
+        }
+        if !card.solid {
+            let border: bool = scan_sample(sc, origin, dim, offset, x - 1i32, y, z) == 0u8
+                || scan_sample(sc, origin, dim, offset, x + 1i32, y, z) == 0u8
+                || scan_sample(sc, origin, dim, offset, x, y - 1i32, z) == 0u8
+                || scan_sample(sc, origin, dim, offset, x, y + 1i32, z) == 0u8
+                || scan_sample(sc, origin, dim, offset, x, y, z - 1i32) == 0u8
+                || scan_sample(sc, origin, dim, offset, x, y, z + 1i32) == 0u8
+            if !border {
+                return ShapeEval { hit: false, ghost_item_hash: 0u64, scan_id: 0i32, scan_pal_1: 0u8 }
+            }
+        }
+        return ShapeEval { hit: true, ghost_item_hash: card.ghost_item_hash, scan_id: card.scan_id, scan_pal_1: pv }
+    }
+    if card.shape == .Composition {
+        let ev: ShapeEval = eval_comp_inside(card, scans, origin, offset, x, y, z)
+        if !ev.hit { return ev }
+        if !card.solid {
+            let border: bool = !eval_comp_inside(card, scans, origin, offset, x - 1i32, y, z).hit
+                || !eval_comp_inside(card, scans, origin, offset, x + 1i32, y, z).hit
+                || !eval_comp_inside(card, scans, origin, offset, x, y - 1i32, z).hit
+                || !eval_comp_inside(card, scans, origin, offset, x, y + 1i32, z).hit
+                || !eval_comp_inside(card, scans, origin, offset, x, y, z - 1i32).hit
+                || !eval_comp_inside(card, scans, origin, offset, x, y, z + 1i32).hit
+            if !border {
+                return ShapeEval { hit: false, ghost_item_hash: 0u64, scan_id: 0i32, scan_pal_1: 0u8 }
+            }
+        }
+        return ev
+    }
+    let pf: PrimFormula = prim_formula_setup(card.shape, origin, dim, offset)
+    let hit: bool = prim_contains(pf, card.solid, x, y, z)
+    ShapeEval { hit, ghost_item_hash: card.ghost_item_hash, scan_id: 0i32, scan_pal_1: 0u8 }
+}
+
+/// Counts blocks inside a primitive shape, bounded by `max_check` total bounding-box voxels.
+/// Returns `-1` when the bounding box exceeds `max_check` (caller shows estimate).
+@budget(max_heap_allocs: 0)
+pub fn count_prim_blocks(kind: ShapeKind, solid: bool, dim: Pos3, max_check: u64) -> i64 {
+    let d: Pos3 = clamp_shape_dim(dim, 512i32)
+    let vol: u64 = d.x.to_u64() * d.y.to_u64() * d.z.to_u64()
+    if kind == .Box {
+        if solid { return vol.to_i64() }
+        if d.x <= 2i32 || d.y <= 2i32 || d.z <= 2i32 { return vol.to_i64() }
+        let inner: u64 = (d.x - 2i32).to_u64() * (d.y - 2i32).to_u64() * (d.z - 2i32).to_u64()
+        return (vol - inner).to_i64()
+    }
+    if vol > max_check { return -1i64 }
+    let pf: PrimFormula = prim_formula_setup(kind, pos3(0i32, 0i32, 0i32), d, pos3(0i32, 0i32, 0i32))
+    let cnt: i64 = 0i64
+    let y: i32 = pf.y1
+    while y < pf.y2 {
+        let z: i32 = pf.z1
+        while z < pf.z2 {
+            let x: i32 = pf.x1
+            while x < pf.x2 {
+                if prim_contains(pf, solid, x, y, z) { cnt += 1i64 }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    cnt
+}
+
+/// Advances a 3D cursor within inclusive `[min_b, max_b]`.
+/// When `top_down` is `true` (quarry/void/pump), sweeps `Y` from `max_b.y` down to `min_b.y`;
+/// otherwise (build/copy/move/liquid) sweeps `Y` from `min_b.y` up to `max_b.y`.
+/// Returns `.None` once the full box is finished.
+@budget(max_heap_allocs: 0)
+pub fn next_box_pos(cur: Pos3, min_b: Pos3, max_b: Pos3, top_down: bool) -> Option<Pos3> {
+    if cur.x < max_b.x {
+        return .Some(Pos3 { x: cur.x + 1i32, y: cur.y, z: cur.z })
+    }
+    if cur.z < max_b.z {
+        return .Some(Pos3 { x: min_b.x, y: cur.y, z: cur.z + 1i32 })
+    }
+    if top_down {
+        if cur.y > min_b.y {
+            return .Some(Pos3 { x: min_b.x, y: cur.y - 1i32, z: min_b.z })
+        }
+    } else {
+        if cur.y < max_b.y {
+            return .Some(Pos3 { x: min_b.x, y: cur.y + 1i32, z: min_b.z })
+        }
+    }
+    .None
+}
+
+/// Returns the starting cursor coordinate for `[min_b, max_b]`.
+@budget(max_heap_allocs: 0)
+pub fn start_box_pos(min_b: Pos3, max_b: Pos3, top_down: bool) -> Pos3 {
+    Pos3 {
+        x: min_b.x,
+        y: if top_down { max_b.y } else { min_b.y },
+        z: min_b.z,
+    }
+}
+
+/// Computes the volume of an inclusive `[min_b, max_b]` box (0 if inverted).
+@budget(max_heap_allocs: 0)
+pub fn box_volume(min_b: Pos3, max_b: Pos3) -> u64 {
+    if max_b.x < min_b.x || max_b.y < min_b.y || max_b.z < min_b.z { return 0u64 }
+    let dx: u64 = (max_b.x.to_i64() - min_b.x.to_i64() + 1i64).to_u64()
+    let dy: u64 = (max_b.y.to_i64() - min_b.y.to_i64() + 1i64).to_u64()
+    let dz: u64 = (max_b.z.to_i64() - min_b.z.to_i64() + 1i64).to_u64()
+    dx * dy * dz
+}
+
+/// Returns `true` when two inclusive boxes `[a0, a1]` and `[b0, b1]` overlap.
+@budget(max_heap_allocs: 0)
+pub fn boxes_overlap(a0: Pos3, a1: Pos3, b0: Pos3, b1: Pos3) -> bool {
+    a0.x <= b1.x && a1.x >= b0.x
+        && a0.y <= b1.y && a1.y >= b0.y
+        && a0.z <= b1.z && a1.z >= b0.z
+}
+
+/// Rotates a relative coordinate `p` around the Y axis by `rot` (matches upstream `BuilderTileEntity.rotate`).
+@budget(max_heap_allocs: 0)
+pub fn rotate_rel_pos(p: Pos3, span_x: i32, span_z: i32, rot: RotateMode) -> Pos3 {
+    match rot {
+        .Rot0 => p,
+        .Rot90 => Pos3 { x: span_z - 1i32 - p.z, y: p.y, z: p.x },
+        .Rot180 => Pos3 { x: span_x - 1i32 - p.x, y: p.y, z: span_z - 1i32 - p.z },
+        .Rot270 => Pos3 { x: p.z, y: p.y, z: span_x - 1i32 - p.x },
+    }
+}
+
+/// Returns rotated `(span_x, span_y, span_z)` for `rot`.
+@budget(max_heap_allocs: 0)
+pub fn rotate_span(span: Pos3, rot: RotateMode) -> Pos3 {
+    match rot {
+        .Rot90 => Pos3 { x: span.z, y: span.y, z: span.x },
+        .Rot270 => Pos3 { x: span.z, y: span.y, z: span.x },
+        _ => span,
+    }
+}
+
+/// Computes the Builder-relative minimum corner offset for a Space Chamber box
+/// (exact match to upstream `BuilderTileEntity.positionBox`). `facing`: `2=N, 3=S, 4=W, 5=E`.
+@budget(max_heap_allocs: 0)
+pub fn position_chamber_box(facing: u8, span: Pos3, anchor: AnchorMode) -> Pos3 {
+    let sx: i32 = span.x
+    let sy: i32 = span.y
+    let sz: i32 = span.z
+    let top: bool = anchor == .Ne || anchor == .Nw
+    let east_side: bool = anchor == .Ne || anchor == .Se
+    let y: i32 = if top { -(sy - 1i32) } else { 0i32 }
+    let x: i32 = 0i32
+    let z: i32 = 0i32
+    match facing {
+        3u8 => { // SOUTH
+            x = if east_side { -(sx - 1i32) } else { 0i32 }
+            z = -sz
+        },
+        2u8 => { // NORTH
+            x = 1i32 - sx + (if east_side { sx - 1i32 } else { 0i32 })
+            z = 1i32
+        },
+        4u8 => { // WEST
+            x = 1i32
+            z = if east_side { -(sz - 1i32) } else { 0i32 }
+        },
+        5u8 => { // EAST
+            x = -sx
+            z = if east_side { 0i32 } else { -(sz - 1i32) }
+        },
+        _ => {
+            z = 1i32
+        },
+    }
+    Pos3 { x, y, z }
+}
+
+/// Appends one value `v` (`0..=254`) to an RLE stream `(rle, run_val, run_cnt)`.
+pub fn rle_push(mut rle: Vec<u8>, mut run_val: u8, mut run_cnt: u8, v: u8) {
+    if run_cnt > 0u8 && run_val == v && run_cnt < 255u8 {
+        run_cnt += 1u8
+        return
+    }
+    if run_cnt > 0u8 {
+        rle.push(run_cnt)
+        rle.push(run_val)
+    }
+    run_val = v
+    run_cnt = 1u8
+}
+
+/// Flushes any pending `(run_val, run_cnt)` into `rle`.
+pub fn rle_flush(mut rle: Vec<u8>, mut run_val: u8, mut run_cnt: u8) {
+    if run_cnt > 0u8 {
+        rle.push(run_cnt)
+        rle.push(run_val)
+        run_cnt = 0u8
+        run_val = 0u8
+    }
+}
+
+/// Extracts the base `"ns:path"` prefix of a canonical `BlockState` string (before `[`).
+pub fn state_base_name(name: str) -> str {
+    let i: u64 = 0u64
+    let n: u64 = name.len()
+    while i < n {
+        if name.byte(i) == 91u8 { // '['
+            return name[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    name.clone()
+}
+
+/// Extracts the namespace `"ns"` of a `"ns:path"` ID string (returns `"minecraft"` if no `:`).
+pub fn id_namespace(full: str) -> str {
+    let i: u64 = 0u64
+    let n: u64 = full.len()
+    while i < n {
+        if full.byte(i) == 58u8 { // ':'
+            return full[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    "minecraft"
+}
+
+/// Rotates common `facing=` / `horizfacing=` / `axis=` properties inside a canonical `BlockState` string.
+/// Full modded `BlockStateBase.rotate(Rotation)` parity awaits `GAP-BG2-04` (`WorldRead.block_state_transform`).
+pub fn rotate_state_name_basic(name: str, rot: RotateMode) -> str {
+    if rot == .Rot0 { return name.clone() }
+    let steps: u32 = match rot {
+        .Rot90 => 1u32,
+        .Rot180 => 2u32,
+        .Rot270 => 3u32,
+        .Rot0 => 0u32,
+    }
+    let s: str = name.clone()
+    let k: u32 = 0u32
+    while k < steps {
+        s = s.replace("facing=north", "facing=__E__")
+        s = s.replace("facing=east", "facing=__S__")
+        s = s.replace("facing=south", "facing=__W__")
+        s = s.replace("facing=west", "facing=north")
+        s = s.replace("facing=__E__", "facing=east")
+        s = s.replace("facing=__S__", "facing=south")
+        s = s.replace("facing=__W__", "facing=west")
+        s = s.replace("axis=x", "axis=__Z__")
+        s = s.replace("axis=z", "axis=x")
+        s = s.replace("axis=__Z__", "axis=z")
+        k += 1u32
+    }
+    s
+}

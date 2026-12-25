@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "rftoolsbuilder:vehicle_card",
+    "g": "minecraft:comparator",
+    "p": "minecraft:paper",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    " C ",
+    "rpr",
+    " g "
+  ],
+  "result": {
+    "id": "rftoolsbuilder:vehicle_status_module"
+  }
+}

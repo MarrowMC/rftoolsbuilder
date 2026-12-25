@@ -1,0 +1,360 @@
+namespace rftoolsbuilder
+
+// Server-side simulation for Scanner (`scanner`), Composer (`composer`), and
+// Projector (`projector`), plus compact colored-voxel preview sampling shared
+// by `GuiShapeCard`, `GuiScanner`, `GuiComposer`, `GuiProjector`, and the 3D
+// `Projector` hologram renderer (textured `BlockStateModel` awaits GAP-BG2-03).
+
+/// Maximum voxels allowed in one Scanner job (`64^3 = 262_144` keeps save blobs compact & fast).
+priv const MAX_SCAN_VOXELS: u64 = 262_144u64
+
+/// Syncs `sc.data_dim` from `sc.slot_in` when an input Shape Card is inserted.
+pub fn scanner_sync_input(cfg: RftbConfig, mut sc: ScannerState) {
+    if !sc.slot_in.is_empty() && card_is_shape(card_type_of(sc.slot_in.item_hash)) {
+        let cd: ShapeCardData = read_shape_card_saved(sc.slot_in)
+        sc.data_dim = clamp_shape_dim(cd.dim, cfg.max_scanner_dim)
+        sc.data_offset = clamp_shape_offset(cd.offset, cfg.max_scanner_offset)
+    }
+}
+
+/// Writes the current `scan_id` and `data_dim` into `sc.slot_out` (if it holds a Shape Card).
+pub fn scanner_update_output_card(mut sc: ScannerState) -> bool needs { marrow.WorldWrite } {
+    if sc.scan_id <= 0i32 || sc.slot_out.is_empty() { return false }
+    if !card_is_shape(card_type_of(sc.slot_out.item_hash)) { return false }
+    let cd: ShapeCardData = read_shape_card_saved(sc.slot_out)
+    cd.shape = .Scan
+    cd.solid = true
+    cd.scan_id = sc.scan_id
+    cd.dim = sc.data_dim
+    write_shape_card_saved(mut sc.slot_out, cd)
+}
+
+/// Starts an incremental world scan centered at `pos + sc.data_offset`.
+pub fn scanner_start(cfg: RftbConfig, mut next_scan_id: i32, mut sc: ScannerState) -> bool {
+    scanner_sync_input(cfg, mut sc)
+    let d: Pos3 = clamp_shape_dim(sc.data_dim, cfg.max_scanner_dim)
+    let vol: u64 = d.x.to_u64() * d.y.to_u64() * d.z.to_u64()
+    if vol == 0u64 || vol > MAX_SCAN_VOXELS {
+        sc.status = "Scan area too large (max 262,144)"
+        return false
+    }
+    if sc.scan_id <= 0i32 {
+        sc.scan_id = next_scan_id
+        next_scan_id += 1i32
+    }
+    sc.data_dim = d
+    sc.scanning = true
+    sc.scan_cursor = 0u64
+    sc.progress_pct = 0i32
+    sc.work_palette.clear()
+    sc.work_rle.clear()
+    sc.work_run_val = 0u8
+    sc.work_run_cnt = 0u8
+    sc.status = "Scanning..."
+    true
+}
+
+/// Runs one server tick for a Scanner at `pos`. Returns `true` if state changed.
+pub fn tick_scanner(
+    cfg: RftbConfig,
+    mut scans: Map<i32, ScanData>,
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mut sc: ScannerState,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if !sc.scanning { return false }
+    let rf: i64 = effective_rf(cfg, cfg.scanner_use_per_tick.to_i64())
+    if sc.energy < rf {
+        sc.status = "Not enough energy!"
+        return false
+    }
+    sc.energy -= rf
+
+    let d: Pos3 = sc.data_dim
+    let dx: u64 = d.x.to_u64()
+    let dy: u64 = d.y.to_u64()
+    let dz: u64 = d.z.to_u64()
+    let total: u64 = dx * dy * dz
+    if total == 0u64 { sc.scanning = false; sc.progress_pct = -1i32; return true }
+
+    let mn: Pos3 = shape_min_corner(pos.xyz(), d, sc.data_offset)
+    let has_filter: bool = !sc.slot_filter.is_empty() && is_filter_module_hash(sc.slot_filter.item_hash)
+    let filter: FilterData = if has_filter { read_filter_saved(sc.slot_filter) } else { FilterData.default() }
+    let budget: u64 = clamp_i32(cfg.surface_area_per_tick, 64i32, 32_768i32).to_u64()
+    let done: u64 = 0u64
+
+    while sc.scan_cursor < total && done < budget {
+        let idx: u64 = sc.scan_cursor
+        sc.scan_cursor += 1u64
+        done += 1u64
+        let ly: u64 = idx % dy
+        let rem: u64 = idx / dy
+        let lz: u64 = rem % dz
+        let lx: u64 = rem / dz
+        let wx: i32 = mn.x + lx.to_i32()
+        let wy: i32 = mn.y + ly.to_i32()
+        let wz: i32 = mn.z + lz.to_i32()
+
+        let val: u8 = 0u8
+        if in_world_bounds(pos.dim, wx, wy, wz) {
+            let sid: u32 = marrow.WorldRead.get_block(pos.dim, wx, wy, wz)
+            if !is_air_state(sid) {
+                let allow: bool = if has_filter {
+                    let ih: u64 = marrow.WorldRead.block_to_item(sid)
+                    filter_matches(mut cat, filter, ih, 0u32)
+                } else { true }
+                if allow {
+                    let nm: str = cat_state_name(mut cat, sid)
+                    if !nm.is_empty() {
+                        let found: i32 = -1i32
+                        let pi: u64 = 0u64
+                        while pi < sc.work_palette.len() {
+                            if sc.work_palette[pi] == nm { found = pi.to_i32(); break }
+                            pi += 1u64
+                        }
+                        if found >= 0i32 {
+                            val = (found + 1i32).to_u8()
+                        } else if sc.work_palette.len() < 254u64 {
+                            sc.work_palette.push(nm)
+                            val = sc.work_palette.len().to_u8()
+                        }
+                    }
+                }
+            }
+        }
+        rle_push(mut sc.work_rle, mut sc.work_run_val, mut sc.work_run_cnt, val)
+        if sc.work_rle.len() >= MAX_SCAN_RLE_BYTES {
+            sc.scanning = false
+            sc.progress_pct = -1i32
+            sc.status = "Scan exceeded RLE limit!"
+            return true
+        }
+    }
+
+    if sc.scan_cursor >= total {
+        rle_flush(mut sc.work_rle, mut sc.work_run_val, mut sc.work_run_cnt)
+        let prev_dc: u32 = match scans.get_view(sc.scan_id) { .Some(old) => old.dirty_counter, .None => 0u32 }
+        let pal: Vec<str> = std.mem.replace<Vec<str>>(mut sc.work_palette, Vec.new<str>())
+        let rle: Vec<u8> = std.mem.replace<Vec<u8>>(mut sc.work_rle, Vec.new<u8>())
+        let pcnt: u64 = pal.len()
+        scans.insert(sc.scan_id, ScanData {
+            scan_id: sc.scan_id,
+            dirty_counter: prev_dc + 1u32,
+            dim: d,
+            palette: move pal,
+            rle: move rle,
+        })
+        sc.scanning = false
+        sc.progress_pct = -1i32
+        let _ = scanner_update_output_card(mut sc)
+        let unit: str = if pcnt == 1u64 { "state" } else { "states" }
+        sc.status = "Done! ID ${sc.scan_id} (${pcnt} ${unit})"
+    } else {
+        sc.progress_pct = ((sc.scan_cursor * 100u64) / total).to_i32()
+    }
+    true
+}
+
+/// Builds the composed `ShapeCardData` from a `ComposerState`'s 9 child slots, ghosts, and modifiers.
+pub fn composer_build_card(cp: ComposerState) -> ShapeCardData {
+    let out: ShapeCardData = ShapeCardData.default()
+    out.shape = .Composition
+    out.solid = true
+    let has_any: bool = false
+    let min_x: i32 = 0i32; let min_y: i32 = 0i32; let min_z: i32 = 0i32
+    let max_x: i32 = 0i32; let max_y: i32 = 0i32; let max_z: i32 = 0i32
+    let i: u64 = 0u64
+    while i < COMPOSER_SLOTS && i < cp.cards.len() {
+        if !cp.cards[i].is_empty() && card_is_shape(card_type_of(cp.cards[i].item_hash)) {
+            let cd: ShapeCardData = read_shape_card_saved(cp.cards[i])
+            if cd.shape != .Composition {
+                let m: ShapeModifier = cp.modifiers[i]
+                let tdim: Pos3 = shape_rot_dim(m.rot, clamp_shape_dim(cd.dim, 512i32))
+                let p1x: i32 = cd.offset.x - tdim.x / 2i32
+                let p1y: i32 = cd.offset.y - tdim.y / 2i32
+                let p1z: i32 = cd.offset.z - tdim.z / 2i32
+                let p2x: i32 = p1x + tdim.x - 1i32
+                let p2y: i32 = p1y + tdim.y - 1i32
+                let p2z: i32 = p1z + tdim.z - 1i32
+                if !has_any {
+                    min_x = p1x; min_y = p1y; min_z = p1z
+                    max_x = p2x; max_y = p2y; max_z = p2z
+                    has_any = true
+                } else {
+                    if p1x < min_x { min_x = p1x }
+                    if p1y < min_y { min_y = p1y }
+                    if p1z < min_z { min_z = p1z }
+                    if p2x > max_x { max_x = p2x }
+                    if p2y > max_y { max_y = p2y }
+                    if p2z > max_z { max_z = p2z }
+                }
+                out.children.push(ShapeChild {
+                    shape: cd.shape,
+                    solid: cd.solid,
+                    dim: cd.dim,
+                    offset: cd.offset,
+                    scan_id: cd.scan_id,
+                    modifier: m,
+                    ghost_item_hash: cp.ghosts[i],
+                })
+            }
+        }
+        i += 1u64
+    }
+    if has_any {
+        let ax: i32 = if -min_x > max_x { -min_x } else { max_x }
+        let ay: i32 = if -min_y > max_y { -min_y } else { max_y }
+        let az: i32 = if -min_z > max_z { -min_z } else { max_z }
+        out.dim = clamp_shape_dim(pos3(ax * 2i32 + 2i32, ay * 2i32 + 2i32, az * 2i32 + 2i32), 512i32)
+    }
+    out
+}
+
+/// Writes the recomposed `ShapeCardData` into `cp.slot_out` if `cp.dirty`.
+pub fn composer_flush(mut cp: ComposerState) -> bool needs { marrow.WorldWrite } {
+    if !cp.dirty { return false }
+    cp.dirty = false
+    if cp.slot_out.is_empty() || !card_is_shape(card_type_of(cp.slot_out.item_hash)) { return false }
+    let cd: ShapeCardData = composer_build_card(cp)
+    write_shape_card_saved(mut cp.slot_out, cd)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_toward(cur: i32, target: i32, step: i32) -> i32 {
+    if cur < target {
+        if cur + step > target { target } else { cur + step }
+    } else if cur > target {
+        if cur - step < target { target } else { cur - step }
+    } else {
+        cur
+    }
+}
+
+/// Runs one server tick for a Projector at `pos`. Returns `(dirty, vis_changed)`.
+pub fn tick_projector(
+    cfg: RftbConfig,
+    pos: DimPos,
+    mut pr: ProjectorState,
+) -> (bool, bool) needs { marrow.WorldRead } {
+    let dirty: bool = false
+    let vis: bool = false
+
+    // Evaluate 4-side N/S/W/E redstone operations (faces 2=N, 3=S, 4=W, 5=E).
+    let mask: u8 = 0u8
+    let side_faces: [u8; 4] = [2u8, 3u8, 4u8, 5u8]
+    let force_on: bool = false
+    let force_off: bool = false
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (weak, strong) = marrow.WorldRead.redstone_signal(pos.dim, pos.x, pos.y, pos.z, side_faces[i])
+        let sig: bool = weak > 0u8 || strong > 0u8
+        let bit: u8 = 1u8 << i.to_u8()
+        if sig { mask = mask | bit }
+        let pulse: bool = sig && (pr.prev_side_mask & bit) == 0u8
+        let op: ProjectorOp = if sig { pr.ops[i].op_on } else { pr.ops[i].op_off }
+        let val: i32 = if sig { pr.ops[i].val_on } else { pr.ops[i].val_off }
+        match op {
+            .On => { force_on = true },
+            .Off => { force_off = true },
+            .Scan => { if pulse { pr.visual_rev += 1u32; vis = true } },
+            .Offset => {
+                let nv: i32 = step_toward(pr.offset_int, clamp_i32(val, 0i32, 500i32), 2i32)
+                if nv != pr.offset_int { pr.offset_int = nv; dirty = true; vis = true }
+            },
+            .Rot => {
+                let nv: i32 = step_toward(pr.angle_int, clamp_i32(val, 0i32, 359i32), 3i32)
+                if nv != pr.angle_int { pr.angle_int = nv; dirty = true; vis = true }
+            },
+            .Scale => {
+                let nv: i32 = step_toward(pr.scale_int, clamp_i32(val, 1i32, 100i32), 1i32)
+                if nv != pr.scale_int { pr.scale_int = nv; dirty = true; vis = true }
+            },
+            .GrayOn => { if !pr.grayscale { pr.grayscale = true; dirty = true; vis = true } },
+            .GrayOff => { if pr.grayscale { pr.grayscale = false; dirty = true; vis = true } },
+            .None => {},
+        }
+        i += 1u64
+    }
+    pr.prev_side_mask = mask
+
+    let has_card: bool = !pr.slot_card.is_empty() && card_is_shape(card_type_of(pr.slot_card.item_hash))
+    let power: u8 = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+    let rs_ok: bool = if force_off { false } else if force_on { true } else { redstone_enabled(pr.rs_mode, power) }
+    let rf: i64 = effective_rf(cfg, cfg.projector_use_per_tick.to_i64())
+    let want: bool = has_card && rs_ok && pr.energy >= rf
+    if want != pr.projecting {
+        pr.projecting = want
+        pr.visual_rev += 1u32
+        dirty = true
+        vis = true
+    }
+    if pr.projecting && rf > 0i64 {
+        pr.energy -= rf
+        dirty = true
+    }
+    (dirty, vis)
+}
+
+/// Samples up to `max_voxels` (`<= MAX_PKT_VOXELS`) centered relative voxels `(rx, ry, rz, 0xRRGGBBFF)`
+/// for a `ShapeCardData` (including `Scan` and `Composition`), using `stride` downsampling for large shapes.
+pub fn build_preview_voxels(
+    mut cat: BlockCatalog,
+    scans: Map<i32, ScanData>,
+    card: ShapeCardData,
+    max_voxels: u64,
+) -> Vec<(i16, i16, i16, u32)> needs { marrow.WorldRead } {
+    let out: Vec<(i16, i16, i16, u32)> = Vec.new<(i16, i16, i16, u32)>()
+    let cap: u64 = if max_voxels > MAX_PKT_VOXELS { MAX_PKT_VOXELS } else { max_voxels }
+    let d: Pos3 = clamp_shape_dim(card.dim, 512i32)
+    let max_axis: i32 = if d.x >= d.y && d.x >= d.z { d.x } else if d.y >= d.z { d.y } else { d.z }
+    let stride: i32 = if max_axis <= 11i32 { 1i32 } else { (max_axis + 9i32) / 10i32 }
+    let origin: Pos3 = pos3(0i32, 0i32, 0i32)
+    let zero: Pos3 = pos3(0i32, 0i32, 0i32)
+    let mn: Pos3 = shape_min_corner(origin, d, zero)
+    let mx: Pos3 = shape_max_corner_incl(origin, d, zero)
+
+    let y: i32 = mn.y
+    while y <= mx.y && out.len() < cap {
+        let z: i32 = mn.z
+        while z <= mx.z && out.len() < cap {
+            let x: i32 = mn.x
+            while x <= mx.x && out.len() < cap {
+                let ev: ShapeEval = eval_shape_card(card, scans, origin, d, zero, x, y, z)
+                if ev.hit {
+                    let col: u32 = 0x5CC8_FFFFu32
+                    if ev.ghost_item_hash != 0u64 {
+                        if marrow.WorldRead.item_to_block(ev.ghost_item_hash) is .Some(gsid) {
+                            col = pack_voxel_sid(gsid)
+                        }
+                    } else if ev.scan_id > 0i32 && ev.scan_pal_1 > 0u8 {
+                        if scans.get_view(ev.scan_id) is .Some(sc) {
+                            let pi: u64 = ev.scan_pal_1.to_u64() - 1u64
+                            if pi < sc.palette.len() {
+                                if cat_state_id(mut cat, sc.palette[pi]) is .Some(psid) {
+                                    col = pack_voxel_sid(psid)
+                                }
+                            }
+                        }
+                    } else {
+                        // Subtle height-graded cyan-mint hologram tint for untextured primitive shapes.
+                        let t: u32 = if d.y <= 1i32 { 128u32 } else {
+                            clamp_i32(((y - mn.y) * 140i32) / (d.y - 1i32), 0i32, 140i32).to_u32()
+                        }
+                        let r: u32 = 70u32 + t / 2u32
+                        let g: u32 = 165u32 + t / 2u32
+                        let b: u32 = 240u32
+                        col = (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xFFu32
+                    }
+                    let sx: i16 = clamp_i32(x / stride, -128i32, 128i32).to_i16()
+                    let sy: i16 = clamp_i32(y / stride, -128i32, 128i32).to_i16()
+                    let sz: i16 = clamp_i32(z / stride, -128i32, 128i32).to_i16()
+                    out.push((sx, sy, sz, col))
+                }
+                x += stride
+            }
+            z += stride
+        }
+        y += stride
+    }
+    out
+}

@@ -1,0 +1,10 @@
+{
+  "replace": false,
+  "values": [
+    "rftoolsbuilder:infused_diamond",
+    {
+      "id": "rftoolsbase:infused_diamond",
+      "required": false
+    }
+  ]
+}

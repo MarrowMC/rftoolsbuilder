@@ -1,0 +1,1442 @@
+namespace rftoolsbuilder
+
+// Marrow lifecycle, world, block, item, PortBus, custom-crafting, networking,
+// command, screen-lifecycle, tooltip, 3D render, and 2D GUI hook entrypoints.
+// All mutable state lives on the heap inside `std.Box<LiveState>` via `marrow.StateLease`.
+
+priv const EV_SNEAKING: u32 = 1u32 << 0u32
+priv const EV_OFFHAND: u32 = 1u32 << 1u32
+priv const EV_CREATIVE: u32 = 1u32 << 2u32
+priv const KEY_ESCAPE: u32 = 256u32
+priv const KEY_E: u32 = 69u32
+
+// --- Lifecycle & persistence ---
+
+/// One-time mod initialization hook.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let cfg: RftbConfig = load_config()
+    sl[0u64].server.cfg = cfg.clone_cfg()
+    sl[0u64].client.cfg = cfg.clone_cfg()
+    sl[0u64].client.cfg_draft = cfg
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    marrow.Core.log(.Info, "RFTools Builder (unofficial Marrow port, 26.3-10.0.4) initialized.")
+}
+
+/// One-time mod shutdown hook (clears transient client UI and drops boxed state).
+pub fn on_shutdown() needs { marrow.Core } {
+    if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        sl[0u64].client.reset_session()
+        sl[0u64].catalog.clear()
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+    marrow.state_drop<std.Box<LiveState>>()
+}
+
+/// Config reload hook.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let cfg: RftbConfig = load_config()
+    sl[0u64].server.cfg = cfg.clone_cfg()
+    sl[0u64].client.cfg = cfg.clone_cfg()
+    sl[0u64].catalog.clear()
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// World load hook: resets transient UI (no ghost screens) and loads `RFTW` v1 data.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].client.reset_session()
+    sl[0u64].catalog.clear()
+    let cfg: RftbConfig = load_config()
+    sl[0u64].server = ServerState.new()
+    sl[0u64].server.cfg = cfg.clone_cfg()
+    sl[0u64].client.cfg = cfg.clone_cfg()
+    sl[0u64].client.cfg_draft = cfg
+
+    let key: u64 = world_save_key()
+    let probe: [u8; 0] = []
+    let n: i64 = marrow.Save.load_blob(key, mut probe)
+    if n > 0i64 && n.to_u64() <= MAX_WORLD_SAVE_BYTES {
+        let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+        let n2: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+        if n2 == n {
+            match decode_world_data(buf.view_of()) {
+                .Some(wd) => {
+                    sl[0u64].server.world = move wd
+                    sl[0u64].server.ports_need_sync = true
+                    sl[0u64].server.visuals_dirty = true
+                },
+                .None => {
+                    marrow.Core.log(.Warn, "rftoolsbuilder: ignored corrupt world_data_v1 blob (checksum/schema mismatch)")
+                },
+            }
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// World save hook: writes checksummed `RFTW` v1 blob.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let raw: Vec<u8> = encode_world_data(sl[0u64].server.world)
+    if raw.len() <= MAX_WORLD_SAVE_BYTES {
+        if marrow.Save.save_blob(world_save_key(), raw.view_of()) {
+            sl[0u64].server.world.dirty = false
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_player_join(mut st: LiveState, pid: u32) needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    send_config_s2c(st.server.cfg, pid)
+    broadcast_visuals(mut st.server, mut st.catalog, pid, marrow.Core.tick())
+}
+
+/// Player join hook: syncs config and active 3D visuals.
+pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_player_join(mut sl[0u64], ev.player_id)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Player leave hook: refunds any carried cursor stack and clears session/rate state.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    close_player_session(mut sl[0u64].server, ev.player_id)
+    let _ = sl[0u64].server.rate.remove(ev.player_id)
+    let _ = sl[0u64].server.want_unmount.remove(ev.player_id)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+// --- PortBus re-registration & machine place/break ---
+
+priv fn sync_all_ports(mut srv: ServerState, mut cat: BlockCatalog) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let cfg: RftbConfig = srv.cfg.clone_cfg()
+    let bk: [DimPos] = srv.world.builders.keys_view()
+    let i: u64 = 0u64
+    while i < bk.len() { set_machine_ports(bk[i], true, true, cfg.builder_max_rf.to_i64(), true); i += 1u64 }
+    let shk: [DimPos] = srv.world.shields.keys_view()
+    let sh_list: Vec<DimPos> = Vec.with_capacity<DimPos>(shk.len())
+    i = 0u64
+    while i < shk.len() { sh_list.push(shk[i]); i += 1u64 }
+    i = 0u64
+    while i < sh_list.len() {
+        let dp: DimPos = sh_list[i]
+        if srv.world.shields.remove(dp) is .Some(st) {
+            let (_mb, mr, _rt, _df, _cf) = shield_tier_stats(cfg, st.tier)
+            set_machine_ports(dp, true, true, mr, true)
+            shield_refresh_mimic(mut cat, mut st)
+            srv.world.shields.insert(dp, move st)
+        }
+        i += 1u64
+    }
+    let sck: [DimPos] = srv.world.scanners.keys_view()
+    i = 0u64
+    while i < sck.len() { set_machine_ports(sck[i], true, true, cfg.scanner_max_rf.to_i64(), true); i += 1u64 }
+    let cpk: [DimPos] = srv.world.composers.keys_view()
+    i = 0u64
+    while i < cpk.len() { set_machine_ports(cpk[i], true, false, 0i64, true); i += 1u64 }
+    let prk: [DimPos] = srv.world.projectors.keys_view()
+    i = 0u64
+    while i < prk.len() { set_machine_ports(prk[i], true, true, cfg.projector_max_rf.to_i64(), true); i += 1u64 }
+    let mvk: [DimPos] = srv.world.movers.keys_view()
+    i = 0u64
+    while i < mvk.len() { set_machine_ports(mvk[i], true, false, 0i64, true); i += 1u64 }
+    let mck: [DimPos] = srv.world.mover_ctrls.keys_view()
+    i = 0u64
+    while i < mck.len() { set_machine_ports(mck[i], false, true, cfg.mover_max_rf.to_i64(), true); i += 1u64 }
+    let vbk: [DimPos] = srv.world.vehicle_builders.keys_view()
+    i = 0u64
+    while i < vbk.len() { set_machine_ports(vbk[i], true, false, 0i64, true); i += 1u64 }
+    srv.ports_need_sync = false
+}
+
+priv fn ensure_machine(mut srv: ServerState, mut cat: BlockCatalog, dp: DimPos, mk: MachineKind, meta_id: u32, player_id: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let raw_opt: Option<Vec<u8>> = if meta_id != 0u32 {
+        match read_host_mcp1(meta_id) {
+            .Some(r) => mcp1_get_key(r.view_of(), COMP_MACHINE),
+            .None => .None,
+        }
+    } else { .None }
+    let pname: str = if player_id != 0u32 { marrow.WorldRead.player_name(player_id) } else { "" }
+    let cfg_en: i64 = read_energy_live(meta_id)
+
+    match mk {
+        .Builder => {
+            if srv.world.builders.contains(dp) { return }
+            let st: BuilderState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: BuilderState = r_builder(raw.view_of(), mut c); if c.bad { BuilderState.new() } else { s } },
+                .None => BuilderState.new(),
+            }
+            if cfg_en > st.energy { st.energy = clamp_i64(cfg_en, 0i64, srv.cfg.builder_max_rf.to_i64()) }
+            st.owner_id = player_id
+            if !pname.is_empty() { st.owner_name = pname }
+            srv.world.builders.insert(dp, move st)
+            set_machine_ports(dp, true, true, srv.cfg.builder_max_rf.to_i64(), true)
+        },
+        .ChamberCtrl => {
+            if srv.world.chamber_ctrls.contains(dp) { return }
+            let ch: i32 = srv.world.next_channel
+            srv.world.next_channel += 1i32
+            srv.world.chamber_ctrls.insert(dp, ChamberCtrlState.new(ch))
+        },
+        .Shield { tier } => {
+            if srv.world.shields.contains(dp) { return }
+            let st: ShieldState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: ShieldState = r_shield(raw.view_of(), mut c); if c.bad { ShieldState.new(tier) } else { s.tier = tier; s } },
+                .None => ShieldState.new(tier),
+            }
+            let (_mb, mr, _rt, _df, _cf) = shield_tier_stats(srv.cfg, tier)
+            if cfg_en > st.energy { st.energy = clamp_i64(cfg_en, 0i64, mr) }
+            if !pname.is_empty() { st.owner_name = pname }
+            srv.world.shields.insert(dp, move st)
+            set_machine_ports(dp, true, true, mr, true)
+        },
+        .Scanner => {
+            if srv.world.scanners.contains(dp) { return }
+            let st: ScannerState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: ScannerState = r_scanner(raw.view_of(), mut c); if c.bad { ScannerState.new() } else { s } },
+                .None => ScannerState.new(),
+            }
+            if cfg_en > st.energy { st.energy = clamp_i64(cfg_en, 0i64, srv.cfg.scanner_max_rf.to_i64()) }
+            srv.world.scanners.insert(dp, move st)
+            set_machine_ports(dp, true, true, srv.cfg.scanner_max_rf.to_i64(), true)
+        },
+        .Composer => {
+            if srv.world.composers.contains(dp) { return }
+            let st: ComposerState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: ComposerState = r_composer(raw.view_of(), mut c); if c.bad { ComposerState.new() } else { s } },
+                .None => ComposerState.new(),
+            }
+            srv.world.composers.insert(dp, move st)
+            set_machine_ports(dp, true, false, 0i64, true)
+        },
+        .Projector => {
+            if srv.world.projectors.contains(dp) { return }
+            let st: ProjectorState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: ProjectorState = r_projector(raw.view_of(), mut c); if c.bad { ProjectorState.new() } else { s } },
+                .None => ProjectorState.new(),
+            }
+            if cfg_en > st.energy { st.energy = clamp_i64(cfg_en, 0i64, srv.cfg.projector_max_rf.to_i64()) }
+            srv.world.projectors.insert(dp, move st)
+            set_machine_ports(dp, true, true, srv.cfg.projector_max_rf.to_i64(), true)
+        },
+        .Mover => {
+            if srv.world.movers.contains(dp) { return }
+            let st: MoverState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: MoverState = r_mover(raw.view_of(), mut c); if c.bad { MoverState.new() } else { s } },
+                .None => MoverState.new(),
+            }
+            if !st.slot_card.is_empty() {
+                let inv_sid: u32 = ensure_inv_mover_sid(mut srv, mut cat)
+                mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, dp, mut st)
+            }
+            srv.world.movers.insert(dp, move st)
+            set_machine_ports(dp, true, false, 0i64, true)
+        },
+        .MoverCtrl => {
+            if srv.world.mover_ctrls.contains(dp) { return }
+            let st: MoverCtrlState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: MoverCtrlState = r_mover_ctrl(raw.view_of(), mut c); if c.bad { MoverCtrlState.new() } else { s } },
+                .None => MoverCtrlState.new(),
+            }
+            if cfg_en > st.energy { st.energy = clamp_i64(cfg_en, 0i64, srv.cfg.mover_max_rf.to_i64()) }
+            srv.world.mover_ctrls.insert(dp, move st)
+            set_machine_ports(dp, false, true, srv.cfg.mover_max_rf.to_i64(), true)
+        },
+        .VehicleBuilder => {
+            if srv.world.vehicle_builders.contains(dp) { return }
+            let st: VehicleBuilderState = match raw_opt {
+                .Some(raw) => { let c: Cur = Cur.new(); let s: VehicleBuilderState = r_vehicle_builder(raw.view_of(), mut c); if c.bad { VehicleBuilderState.new() } else { s } },
+                .None => VehicleBuilderState.new(),
+            }
+            srv.world.vehicle_builders.insert(dp, move st)
+            set_machine_ports(dp, true, false, 0i64, true)
+        },
+    }
+    srv.world.dirty = true
+    srv.visuals_dirty = true
+}
+
+priv fn drop_machine_item(dp: DimPos, item_path: str, payload: [u8], has_energy: bool, energy: i64, max_energy: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mid: u32 = intern_mcp1_key(component.META_ID_EMPTY, COMP_MACHINE, payload, has_energy, energy, max_energy) ?? 0u32
+    let sh: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(rftb_hash(item_path)), amount: 1i64, aux_val: mid.to_u64(),
+    }
+    let p: marrow.Vec3d = marrow.Vec3d { x: dp.x.to_f64() + 0.5f64, y: dp.y.to_f64() + 0.5f64, z: dp.z.to_f64() + 0.5f64 }
+    let _ = marrow.WorldWrite.drop_item_ex(dp.dim, p, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, sh, 10i32)
+}
+
+/// Removes a machine at `dp`, cleaning up world side-effects and optionally dropping an `MCP1`-preserved BlockItem.
+/// Returns `true` if a custom item was dropped (caller calls `Core.suppress_vanilla_drops()`).
+priv fn remove_machine(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    dp: DimPos,
+    mk: MachineKind,
+    should_drop_item: bool,
+    is_creative: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    close_sessions_at(mut srv, dp)
+    let dropped_custom: bool = false
+    match mk {
+        .Builder => {
+            set_machine_ports(dp, true, true, 0i64, false)
+            if srv.world.builders.remove(dp) is .Some(st) {
+                builder_release_chunk(dp, mut st)
+                builder_clear_support(mut cat, dp, mut st)
+                let i: u64 = 0u64
+                while i < st.overflow.len() {
+                    let ov: SavedStack = st.overflow[i].clone_stack()
+                    drop_saved_stack(dp, mut ov)
+                    i += 1u64
+                }
+                st.overflow.clear()
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                    w_builder(mut b, st, true)
+                    drop_machine_item(dp, BLK_BUILDER, b.view_of(), true, st.energy, srv.cfg.builder_max_rf.to_i64())
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_saved_stack(dp, mut st.slot_card)
+                    drop_saved_stack(dp, mut st.slot_filter)
+                }
+            }
+        },
+        .ChamberCtrl => {
+            if srv.world.chamber_ctrls.remove(dp) is .Some(cc) {
+                if cc.channel >= 0i32 { let _ = srv.world.chambers.remove(cc.channel) }
+            }
+        },
+        .Shield { tier } => {
+            set_machine_ports(dp, true, true, 0i64, false)
+            if srv.world.shields.remove(dp) is .Some(st) {
+                shield_decompose(mut cat, mut srv.world.shield_owner, dp, mut st)
+                let (_mb, mr, _rt, _df, _cf) = shield_tier_stats(srv.cfg, tier)
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                    w_shield(mut b, st, true)
+                    drop_machine_item(dp, shield_tier_path(tier), b.view_of(), true, st.energy, mr)
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_saved_stack(dp, mut st.slot_camo)
+                    drop_saved_stack(dp, mut st.slot_shape)
+                    drop_saved_stack(dp, mut st.slot_shard)
+                }
+            }
+        },
+        .Scanner => {
+            set_machine_ports(dp, true, true, 0i64, false)
+            if srv.world.scanners.remove(dp) is .Some(st) {
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                    w_scanner(mut b, st)
+                    drop_machine_item(dp, BLK_SCANNER, b.view_of(), true, st.energy, srv.cfg.scanner_max_rf.to_i64())
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_saved_stack(dp, mut st.slot_in); drop_saved_stack(dp, mut st.slot_out)
+                    drop_saved_stack(dp, mut st.slot_filter); drop_saved_stack(dp, mut st.slot_modifier)
+                }
+            }
+        },
+        .Composer => {
+            set_machine_ports(dp, true, false, 0i64, false)
+            if srv.world.composers.remove(dp) is .Some(st) {
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                    w_composer(mut b, st)
+                    drop_machine_item(dp, BLK_COMPOSER, b.view_of(), false, 0i64, 0i64)
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_saved_stack(dp, mut st.slot_out)
+                    let i: u64 = 0u64
+                    while i < st.cards.len() { let cs_i: SavedStack = st.cards[i].clone_stack(); drop_saved_stack(dp, mut cs_i); i += 1u64 }
+                }
+            }
+        },
+        .Projector => {
+            set_machine_ports(dp, true, true, 0i64, false)
+            if srv.world.projectors.remove(dp) is .Some(st) {
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                    w_projector(mut b, st)
+                    drop_machine_item(dp, BLK_PROJECTOR, b.view_of(), true, st.energy, srv.cfg.projector_max_rf.to_i64())
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_saved_stack(dp, mut st.slot_card)
+                }
+            }
+        },
+        .Mover => {
+            set_machine_ports(dp, true, false, 0i64, false)
+            if srv.world.movers.remove(dp) is .Some(st) {
+                mover_stop_sound(dp, mut st)
+                mover_clear_parked(mut cat, mut srv.world.mover_owner, dp, mut st)
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                    w_mover(mut b, st, true)
+                    drop_machine_item(dp, BLK_MOVER, b.view_of(), false, 0i64, 0i64)
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_saved_stack(dp, mut st.slot_card)
+                }
+            }
+        },
+        .MoverCtrl => {
+            set_machine_ports(dp, false, true, 0i64, false)
+            if srv.world.mover_ctrls.remove(dp) is .Some(st) {
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    w_mover_ctrl(mut b, st, true)
+                    drop_machine_item(dp, BLK_MOVER_CONTROLLER, b.view_of(), true, st.energy, srv.cfg.mover_max_rf.to_i64())
+                    dropped_custom = true
+                }
+            }
+        },
+        .VehicleBuilder => {
+            set_machine_ports(dp, true, false, 0i64, false)
+            if srv.world.vehicle_builders.remove(dp) is .Some(st) {
+                if should_drop_item && !is_creative {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                    w_vehicle_builder(mut b, st)
+                    drop_machine_item(dp, BLK_VEHICLE_BUILDER, b.view_of(), false, 0i64, 0i64)
+                    dropped_custom = true
+                } else if !is_creative {
+                    drop_saved_stack(dp, mut st.slot_space)
+                    drop_saved_stack(dp, mut st.slot_vehicle)
+                }
+            }
+        },
+    }
+    srv.world.dirty = true
+    srv.visuals_dirty = true
+    dropped_custom
+}
+
+priv fn hk_block_place(mut st: LiveState, dp: DimPos, mk: MachineKind, meta_id: u32, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    ensure_machine(mut st.server, mut st.catalog, dp, mk, meta_id, pid)
+}
+
+/// Block place hook: initializes machine state (restoring `COMP_MACHINE` if present) and registers `PortBus`.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(mk) = machine_kind_of(ev.block_hash) else { return }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_block_place(mut sl[0u64], dpos(ev.dim, ev.x, ev.y, ev.z), mk, ev.meta_id, ev.player_id)
+    marrow.Save.mark_dirty()
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_block_break(mut st: LiveState, dp: DimPos, mk: MachineKind, can_h: bool, is_cr: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    remove_machine(mut st.server, mut st.catalog, dp, mk, can_h, is_cr)
+}
+
+/// Block break hook: cleans up machine side-effects and drops `MCP1`-preserved BlockItem atomically.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(mk) = machine_kind_of(ev.block_hash) else { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let is_cr: bool = (ev.flags & EV_CREATIVE) != 0u32 || player_is_creative(ev.player_id)
+    let can_h: bool = marrow.event_can_harvest(ev)
+    let dropped: bool = hk_block_break(mut sl[0u64], dpos(ev.dim, ev.x, ev.y, ev.z), mk, can_h, is_cr)
+    if dropped { marrow.Core.suppress_vanilla_drops() }
+    marrow.Save.mark_dirty()
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_block_attack(mut ls: LiveState, dp: DimPos, tier: u8, pid: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    ensure_machine(mut ls.server, mut ls.catalog, dp, .Shield { tier }, 0u32, pid)
+    if ls.server.world.shields.remove(dp) is .Some(st) {
+        if st.composed {
+            shield_decompose(mut ls.catalog, mut ls.server.world.shield_owner, dp, mut st)
+        } else {
+            let _ = shield_compose(ls.server.cfg, ls.server.world.scans, mut ls.catalog, mut ls.server.world.shield_owner, dp, mut st, true)
+        }
+        send_actionbar(pid, st.status)
+        ls.server.world.shields.insert(dp, move st)
+        ls.server.world.dirty = true
+        ls.server.visuals_dirty = true
+        marrow.Save.mark_dirty()
+    }
+}
+
+/// Block attack hook (left-click): toggles Shield Projector compose/decompose (matches upstream `ShieldProjectorBlock.attack`).
+pub fn on_block_attack() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(mk) = machine_kind_of(ev.block_hash) else { return }
+    let .Shield { tier } = mk else { return }
+    if (ev.flags & EV_SNEAKING) != 0u32 { return }
+    if (ev.flags & EV_CREATIVE) != 0u32 || player_is_creative(ev.player_id) { return }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_block_attack(mut sl[0u64], dpos(ev.dim, ev.x, ev.y, ev.z), tier, ev.player_id)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Extended `.BlockEvent` hook: handles `shielding_*` `BEV_ENTITY_INSIDE` and orphaned `invisible_mover` cleanup.
+pub fn on_block_event() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(bev) = marrow.WorldWrite.block_event() else { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let dp: DimPos = dpos(bev.dim, bev.x, bev.y, bev.z)
+    if bev.kind == marrow.BEV_ENTITY_INSIDE && is_shielding_hash(bev.block_hash) {
+        if sl[0u64].server.world.shield_owner.lookup(dp) is .Some(owner) {
+            if sl[0u64].server.world.shields.remove(owner) is .Some(st) {
+                if shield_on_entity_inside(sl[0u64].server.cfg, marrow.Core.tick(), mut st, bev.entity_id) {
+                    sl[0u64].server.world.dirty = true
+                    marrow.Save.mark_dirty()
+                }
+                sl[0u64].server.world.shields.insert(owner, move st)
+            }
+        }
+    } else if bev.kind == marrow.BEV_RANDOM_TICK && bev.block_hash == rftb_hash(BLK_INVISIBLE_MOVER) {
+        // Remove orphaned invisible_mover blocks whose owning Mover is gone.
+        if !sl[0u64].server.world.mover_owner.contains(dp) {
+            marrow.WorldWrite.set_block(dp.dim, dp.x, dp.y, dp.z, 0u32)
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+// --- Block & item interactions ---
+
+priv fn open_machine_gui(mut srv: ServerState, mut cat: BlockCatalog, pid: u32, dp: DimPos, mk: MachineKind) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    ensure_machine(mut srv, mut cat, dp, mk, 0u32, pid)
+    let sid: u16 = match mk {
+        .Builder => SCREEN_BUILDER,
+        .ChamberCtrl => SCREEN_CHAMBER_CTRL,
+        .Shield { .. } => SCREEN_SHIELD,
+        .Scanner => SCREEN_SCANNER,
+        .Composer => SCREEN_COMPOSER,
+        .Projector => SCREEN_PROJECTOR,
+        .Mover => SCREEN_MOVER,
+        .MoverCtrl => SCREEN_MOVER_CTRL,
+        .VehicleBuilder => SCREEN_VEHICLE_BUILDER,
+    }
+    close_player_session(mut srv, pid)
+    srv.sessions.insert(pid, OpenSession {
+        screen_id: sid, pos: dp, item_slot: 0u16, from_builder: false, cursor: SavedStack.empty(),
+    })
+    send_session_gui(mut srv, mut cat, pid, true)
+}
+
+priv fn rotate_block_cw(mut cat: BlockCatalog, dp: DimPos) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sid: u32 = marrow.WorldRead.get_block(dp.dim, dp.x, dp.y, dp.z)
+    let nm: str = cat_state_name(mut cat, sid)
+    if !nm.contains("facing=") { return false }
+    let rnm: str = rotate_state_name_basic(nm, .Rot90)
+    if rnm == nm { return false }
+    if cat_state_id(mut cat, rnm) is .Some(nsid) {
+        marrow.WorldWrite.set_block(dp.dim, dp.x, dp.y, dp.z, nsid)
+        return true
+    }
+    false
+}
+
+/// Block interact hook (right-click on a block).
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 || ev.hand == 1u8 { return false }
+    let dp: DimPos = dpos(ev.dim, ev.x, ev.y, ev.z)
+    let sneak: bool = (ev.flags & EV_SNEAKING) != 0u32
+
+    // 1. Support block: RMB removes all 26-connected support blocks.
+    if ev.block_hash == rftb_hash(BLK_SUPPORT) {
+        let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return false }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let _ = remove_connected_support(mut sl[0u64].catalog, dp)
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        marrow.Core.cancel_event()
+        return true
+    }
+
+    // 2. Invisible mover (parked vehicle control panel click).
+    if ev.block_hash == rftb_hash(BLK_INVISIBLE_MOVER) {
+        let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return false }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let handled: bool = false
+        if sl[0u64].server.world.mover_owner.lookup(dp) is .Some(mpos) {
+            let ctrl_opt: Option<DimPos> = match sl[0u64].server.world.movers.get_view(mpos) {
+                .Some(mv) => if mv.has_controller { .Some(dpos(mpos.dim, mv.controller.x, mv.controller.y, mv.controller.z)) } else { .None },
+                .None => .None,
+            }
+            if ctrl_opt is .Some(cdp) {
+                let rows: Vec<MoverNodeRow> = collect_mover_nodes(sl[0u64].server.world, cdp)
+                if !rows.is_empty() {
+                    let hy: f32 = match marrow.Core.event_hit() { .Some(h) => if h.valid != 0u8 { h.hit_y } else { 0.5f32 }, .None => 0.5f32 }
+                    let line: u64 = clamp_i32(((1.0f32 - hy) * 7.0f32).to_i32(), 0i32, 6i32).to_u64()
+                    let pick: u64 = if line < rows.len() { line } else { 0u64 }
+                    let (ok, msg) = hk_mover_dispatch(mut sl[0u64], cdp, rows[pick].pos, marrow.Core.tick())
+                    send_actionbar(ev.player_id, msg)
+                    if ok { sl[0u64].server.visuals_dirty = true; marrow.Save.mark_dirty() }
+                    handled = true
+                }
+            }
+        }
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        if handled { marrow.Core.cancel_event() }
+        return handled
+    }
+
+    let .Some(mk) = machine_kind_of(ev.block_hash) else { return false }
+    // Let held ShapeCard (when sneaking), SpaceChamberCard (on ChamberCtrl), Wrench, FilterModule (sneaking), or VehicleModule handle via on_item_action!
+    if sneak && (card_is_shape(card_type_of(ev.item_hash)) || is_filter_module_hash(ev.item_hash)) {
+        return false
+    }
+    if ev.item_hash == rftb_hash(ITM_SPACE_CHAMBER_CARD) && mk == .ChamberCtrl { return false }
+    if (ev.item_hash == rftb_hash(ITM_VEHICLE_CONTROL_MODULE) || ev.item_hash == rftb_hash(ITM_VEHICLE_STATUS_MODULE))
+        && (mk == .Mover || mk == .MoverCtrl) { return false }
+    if is_wrench_live(ev.item_hash) { return false }
+    if sneak && ev.item_hash != 0u64 { return false }
+
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return false }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_open_machine_gui(mut sl[0u64], ev.player_id, dp, mk)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    marrow.Core.cancel_event()
+    true
+}
+
+/// Item action hook: Shape Card corner-marking & GUI, Space Chamber Card linking & details,
+/// Smart Wrench (mode toggle, select disjoint shield, create chamber, compose shield, rotate, dismantle),
+/// Filter Module (sneak-RMB add block/container, RMB GUI), and Vehicle Control/Status Modules.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let ignore: u32 = marrow.EV_FLAG_ENTITY_INTERACT | marrow.EV_FLAG_ITEM_FINISH_USE
+        | marrow.EV_FLAG_ITEM_USE_TICK | marrow.EV_FLAG_ITEM_RELEASE_USE
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+        | marrow.EV_FLAG_ITEM_CRAFTED
+    if (ev.flags & ignore) != 0u32 || ev.player_id == 0u32 { return }
+    let is_off: bool = (ev.flags & EV_OFFHAND) != 0u32 || ev.hand == 1u8
+    let slot: u16 = if is_off {
+        SLOT_OFFHAND
+    } else {
+        let sel: u32 = marrow.WorldRead.player_selected_slot(ev.player_id.to_u64())
+        if sel > marrow.PLAYER_MAX_HOTBAR_SLOT { return }
+        sel.to_u16()
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if marrow.stack_handle_is_empty(sh) { return }
+    let ih: u64 = sh.key.bits
+    let mid: u32 = stack_meta_id(sh)
+    let sneak: bool = (ev.flags & EV_SNEAKING) != 0u32
+    let on_block: bool = ev.block_hash != 0u64 || ev.block_state_id != 0u32
+    let dp: DimPos = dpos(ev.dim, ev.x, ev.y, ev.z)
+
+    let ct: CardType = card_type_of(ih)
+    let is_wr: bool = is_smart_wrench_hash(ih)
+    let is_fl: bool = is_filter_module_hash(ih)
+    let is_vm: bool = ih == rftb_hash(ITM_VEHICLE_CONTROL_MODULE) || ih == rftb_hash(ITM_VEHICLE_STATUS_MODULE)
+    if ct == .None && !is_wr && !is_fl && !is_vm { return }
+
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_item_action(mut sl[0u64], ev, slot, sh, ih, mid, sneak, on_block, dp, ct, is_wr, is_fl, is_vm)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_item_action(
+    mut ls: LiveState,
+    ev: marrow.EventContext,
+    slot: u16,
+    sh: marrow.StackHandle,
+    ih: u64,
+    mid: u32,
+    sneak: bool,
+    on_block: bool,
+    dp: DimPos,
+    ct: CardType,
+    is_wr: bool,
+    is_fl: bool,
+    is_vm: bool,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let bh: u64 = if ev.block_hash != 0u64 { ev.block_hash } else if on_block { cat_base_hash(mut ls.catalog, ev.block_state_id) } else { 0u64 }
+
+    // 1. Space Chamber Card
+    if ct == .Space {
+        if on_block && bh == rftb_hash(BLK_SPACE_CHAMBER_CONTROLLER) {
+            ensure_machine(mut ls.server, mut ls.catalog, dp, .ChamberCtrl, 0u32, ev.player_id)
+            if ls.server.world.chamber_ctrls.lookup(dp) is .Some(cc) {
+                let cd: ShapeCardData = read_shape_card_live(mid)
+                cd.channel = cc.channel
+                let enc: Vec<u8> = encode_shape_card(cd)
+                if intern_mcp1_key(mid, COMP_SHAPECARD, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                    let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                    send_msg(ev.player_id, "Card is set to channel '${cc.channel}'")
+                }
+            }
+            marrow.Core.cancel_event()
+        } else if !on_block && !sneak {
+            let cd: ShapeCardData = read_shape_card_live(mid)
+            if cd.channel >= 0i32 {
+                close_player_session(mut ls.server, ev.player_id)
+                ls.server.sessions.insert(ev.player_id, OpenSession {
+                    screen_id: SCREEN_CHAMBER_DETAILS, pos: dp, item_slot: slot, from_builder: false, cursor: SavedStack.empty(),
+                })
+                send_session_gui(mut ls.server, mut ls.catalog, ev.player_id, true)
+            } else {
+                send_msg(ev.player_id, "Card is not linked!")
+            }
+            marrow.Core.cancel_event()
+        }
+            return
+    }
+
+    // 2. Shape Cards (11 variants)
+    if card_is_shape(ct) {
+        let cd: ShapeCardData = read_shape_card_live(mid)
+        if on_block {
+            if cd.mark_mode == MARK_NONE {
+                if sneak {
+                    if bh == rftb_hash(BLK_BUILDER) {
+                        cd.mark_mode = MARK_CORNER1
+                        cd.has_mark_builder = true
+                        cd.mark_builder = dp
+                        cd.has_mark_corner1 = false
+                        let enc: Vec<u8> = encode_shape_card(cd)
+                        if intern_mcp1_key(mid, COMP_SHAPECARD, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                            let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                        }
+                        send_msg(ev.player_id, "Now select the first corner")
+                    } else {
+                        send_msg(ev.player_id, "You can only do this on a builder!")
+                    }
+                    marrow.Core.cancel_event()
+                }
+            } else if cd.mark_mode == MARK_CORNER1 {
+                if !cd.has_mark_builder || cd.mark_builder.dim != dp.dim {
+                    send_msg(ev.player_id, "The Builder is in another dimension!")
+                } else if cd.mark_builder == dp {
+                    cd.mark_mode = MARK_NONE
+                    send_msg(ev.player_id, "Cleared area selection mode!")
+                } else {
+                    cd.mark_mode = MARK_CORNER2
+                    cd.has_mark_corner1 = true
+                    cd.mark_corner1 = dp.xyz()
+                    send_msg(ev.player_id, "Now select the second corner")
+                }
+                let enc: Vec<u8> = encode_shape_card(cd)
+                if intern_mcp1_key(mid, COMP_SHAPECARD, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                    let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                }
+                marrow.Core.cancel_event()
+            } else {
+                if !cd.has_mark_builder || cd.mark_builder.dim != dp.dim || cd.mark_builder == dp || !cd.has_mark_corner1 {
+                    cd.mark_mode = MARK_NONE
+                    send_msg(ev.player_id, "Cleared area selection mode!")
+                } else {
+                    let (nd, no) = corner_select_to_dim_offset(cd.mark_builder.xyz(), cd.mark_corner1, dp.xyz())
+                    cd.dim = clamp_shape_dim(nd, ls.server.cfg.max_builder_dim)
+                    cd.offset = clamp_shape_offset(no, ls.server.cfg.max_builder_offset)
+                    cd.mark_mode = MARK_NONE
+                    cd.has_mark_corner1 = false
+                    send_msg(ev.player_id, "New shape settings copied to the shape card! (${cd.dim.x}x${cd.dim.y}x${cd.dim.z})")
+                }
+                let enc: Vec<u8> = encode_shape_card(cd)
+                if intern_mcp1_key(mid, COMP_SHAPECARD, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                    let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                }
+                marrow.Core.cancel_event()
+            }
+        } else if !sneak {
+            close_player_session(mut ls.server, ev.player_id)
+            ls.server.sessions.insert(ev.player_id, OpenSession {
+                screen_id: SCREEN_SHAPE_CARD, pos: dp, item_slot: slot, from_builder: false, cursor: SavedStack.empty(),
+            })
+            send_session_gui(mut ls.server, mut ls.catalog, ev.player_id, true)
+            marrow.Core.cancel_event()
+        }
+            return
+    }
+
+    // 3. Smart Wrench
+    if is_wr {
+        let wd: WrenchData = read_wrench_live(mid)
+        if !on_block {
+            if sneak {
+                wd.select_mode = !wd.select_mode
+                wd.has_selected = false
+                let enc: Vec<u8> = encode_wrench(wd)
+                if intern_mcp1_key(mid, COMP_WRENCH, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                    let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                }
+                send_actionbar(ev.player_id, if wd.select_mode { "Smart Wrench: Select mode" } else { "Smart Wrench: Wrench mode" })
+                marrow.Core.cancel_event()
+            }
+        } else if wd.select_mode {
+            if machine_kind_of(bh) is .Some(.Shield { tier }) {
+                ensure_machine(mut ls.server, mut ls.catalog, dp, .Shield { tier }, 0u32, ev.player_id)
+                wd.has_selected = true; wd.selected = dp
+                let enc: Vec<u8> = encode_wrench(wd)
+                if intern_mcp1_key(mid, COMP_WRENCH, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                    let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                }
+                send_msg(ev.player_id, "Selected Shield Projector at ${dp.x}, ${dp.y}, ${dp.z}")
+                marrow.Core.cancel_event()
+            } else if wd.has_selected && shield_template_color(bh).is_some() {
+                if ls.server.world.shields.remove(wd.selected) is .Some(st) {
+                    let (ok, msg) = shield_add_disjoint(ls.server.cfg, mut ls.catalog, mut ls.server.world.shield_owner, wd.selected, mut st, dp)
+                    send_msg(ev.player_id, msg)
+                    ls.server.world.shields.insert(wd.selected, move st)
+                    if ok { ls.server.world.dirty = true; ls.server.visuals_dirty = true; marrow.Save.mark_dirty() }
+                }
+                marrow.Core.cancel_event()
+            }
+        } else if machine_kind_of(bh) is .Some(mk) {
+            if sneak {
+                // Atomic wrench dismantle (preserves full MCP1 energy/inventory/settings, zero dupe!).
+                ensure_machine(mut ls.server, mut ls.catalog, dp, mk, 0u32, ev.player_id)
+                let dropped: bool = remove_machine(mut ls.server, mut ls.catalog, dp, mk, true, false)
+                if !dropped && mk == .ChamberCtrl {
+                    let ds: SavedStack = SavedStack { item_hash: rftb_hash(BLK_SPACE_CHAMBER_CONTROLLER), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+                    drop_saved_stack(dp, mut ds)
+                }
+                let _ = marrow.WorldWrite.set_block_flags(dp.dim, dp.x, dp.y, dp.z, 0u32,
+                    marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+                marrow.Save.mark_dirty()
+            } else if mk == .ChamberCtrl {
+                ensure_machine(mut ls.server, mut ls.catalog, dp, mk, 0u32, ev.player_id)
+                let (ok, msg) = create_space_chamber(mut ls.server.world, mut ls.catalog, ls.server.cfg, dp)
+                send_msg(ev.player_id, msg)
+                if ok {
+                    let vp: marrow.Vec3d = marrow.Vec3d { x: dp.x.to_f64() + 0.5f64, y: dp.y.to_f64() + 0.5f64, z: dp.z.to_f64() + 0.5f64 }
+                    marrow.WorldWrite.play_sound(id_hash(SND_BELL_FULL), 0u64, dp.dim, vp, 1.0f32, 1.0f32, 0u16)
+                    marrow.Save.mark_dirty()
+                }
+            } else if mk is .Shield { tier } {
+                ensure_machine(mut ls.server, mut ls.catalog, dp, .Shield { tier }, 0u32, ev.player_id)
+                if ls.server.world.shields.remove(dp) is .Some(st) {
+                    if st.composed {
+                        shield_decompose(mut ls.catalog, mut ls.server.world.shield_owner, dp, mut st)
+                    } else {
+                        let _ = shield_compose(ls.server.cfg, ls.server.world.scans, mut ls.catalog, mut ls.server.world.shield_owner, dp, mut st, false)
+                    }
+                    send_msg(ev.player_id, st.status)
+                    ls.server.world.shields.insert(dp, move st)
+                    ls.server.world.dirty = true; ls.server.visuals_dirty = true; marrow.Save.mark_dirty()
+                }
+            } else {
+                let _ = rotate_block_cw(mut ls.catalog, dp)
+            }
+            marrow.Core.cancel_event()
+        } else if mover_control_page(bh).is_some() || bh == rftb_hash(BLK_MOVER_STATUS) {
+            if rotate_block_cw(mut ls.catalog, dp) { marrow.Core.cancel_event() }
+        }
+            return
+    }
+
+    // 4. Filter Module
+    if is_fl {
+        if on_block && sneak {
+            let fd: FilterData = read_filter_live(mid)
+            if copy_container_into_filter(mut ls.catalog, dp, mut fd) {
+                send_msg(ev.player_id, "Stored inventory contents in filter")
+            } else {
+                let sid: u32 = marrow.WorldRead.get_block(dp.dim, dp.x, dp.y, dp.z)
+                let bih: u64 = marrow.WorldRead.block_to_item(sid)
+                if bih != 0u64 {
+                    let e: FilterEntry = make_filter_entry(mut ls.catalog, bih, 0u32)
+                    if filter_add_unique(mut fd, e) { send_msg(ev.player_id, "Added block to filter") }
+                }
+            }
+            let enc: Vec<u8> = encode_filter(fd)
+            if intern_mcp1_key(mid, COMP_FILTER, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+            }
+            marrow.Core.cancel_event()
+        } else if !on_block {
+            close_player_session(mut ls.server, ev.player_id)
+            ls.server.sessions.insert(ev.player_id, OpenSession {
+                screen_id: SCREEN_FILTER, pos: dp, item_slot: slot, from_builder: false, cursor: SavedStack.empty(),
+            })
+            send_session_gui(mut ls.server, mut ls.catalog, ev.player_id, true)
+            marrow.Core.cancel_event()
+        }
+            return
+    }
+
+    // 5. Vehicle Control / Status Module
+    if is_vm {
+        if on_block && (bh == rftb_hash(BLK_MOVER) || bh == rftb_hash(BLK_MOVER_CONTROLLER)) {
+            let md: VehicleModuleData = VehicleModuleData { bound: true, target: dp }
+            let enc: Vec<u8> = encode_vehicle_module(md)
+            if intern_mcp1_key(mid, COMP_VEHICLE_MODULE, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                let _ = marrow.WorldWrite.set_player_slot(ev.player_id, slot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                send_msg(ev.player_id, "Module bound to ${dp.x}, ${dp.y}, ${dp.z}")
+            }
+            marrow.Core.cancel_event()
+        } else if !on_block {
+            let md: VehicleModuleData = read_vehicle_module_live(mid)
+            if md.bound {
+                close_player_session(mut ls.server, ev.player_id)
+                ls.server.sessions.insert(ev.player_id, OpenSession {
+                    screen_id: SCREEN_VEHICLE_MODULE, pos: md.target, item_slot: slot, from_builder: false, cursor: SavedStack.empty(),
+                })
+                send_session_gui(mut ls.server, mut ls.catalog, ev.player_id, true)
+            } else {
+                send_msg(ev.player_id, "Module is not bound to a Mover!")
+            }
+            marrow.Core.cancel_event()
+        }
+    }
+}
+
+// --- Server tick ---
+
+/// Server tick hook: ticks Builders, Shields, Scanners, Composers, Projectors, and Movers.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_server_tick(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_server_tick(mut ls: LiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    let tick: u64 = marrow.Core.tick()
+
+    if ls.server.ports_need_sync {
+        sync_all_ports(mut ls.server, mut ls.catalog)
+    }
+
+    let any_dirty: bool = false
+    let cfg: RftbConfig = ls.server.cfg.clone_cfg()
+
+    // 1. Builders
+    if !ls.server.world.builders.is_empty() {
+        let kv: [DimPos] = ls.server.world.builders.keys_view()
+        let keys: Vec<DimPos> = Vec.with_capacity<DimPos>(kv.len())
+        let i: u64 = 0u64
+        while i < kv.len() { keys.push(kv[i]); i += 1u64 }
+        i = 0u64
+        while i < keys.len() {
+            let dp: DimPos = keys[i]; i += 1u64
+            if ls.server.world.builders.remove(dp) is .Some(st) {
+                if tick_builder(cfg, ls.server.world.chambers, ls.server.world.scans, mut ls.catalog, dp, mut st) {
+                    any_dirty = true
+                    if !st.has_scan || (tick % 5u64) == 0u64 { ls.server.visuals_dirty = true }
+                }
+                ls.server.world.builders.insert(dp, move st)
+            }
+        }
+    }
+
+    // 2. Shields
+    if !ls.server.world.shields.is_empty() {
+        let kv: [DimPos] = ls.server.world.shields.keys_view()
+        let keys: Vec<DimPos> = Vec.with_capacity<DimPos>(kv.len())
+        let i: u64 = 0u64
+        while i < kv.len() { keys.push(kv[i]); i += 1u64 }
+        i = 0u64
+        while i < keys.len() {
+            let dp: DimPos = keys[i]; i += 1u64
+            if ls.server.world.shields.remove(dp) is .Some(st) {
+                let (d, v) = tick_shield(cfg, mut ls.catalog, mut ls.server.world.shield_owner, dp, mut st)
+                if d { any_dirty = true }
+                if v { ls.server.visuals_dirty = true }
+                ls.server.world.shields.insert(dp, move st)
+            }
+        }
+    }
+
+    // 3. Scanners
+    if !ls.server.world.scanners.is_empty() {
+        let kv: [DimPos] = ls.server.world.scanners.keys_view()
+        let keys: Vec<DimPos> = Vec.with_capacity<DimPos>(kv.len())
+        let i: u64 = 0u64
+        while i < kv.len() { keys.push(kv[i]); i += 1u64 }
+        i = 0u64
+        while i < keys.len() {
+            let dp: DimPos = keys[i]; i += 1u64
+            if ls.server.world.scanners.remove(dp) is .Some(st) {
+                if tick_scanner(cfg, mut ls.server.world.scans, mut ls.catalog, dp, mut st) {
+                    any_dirty = true
+                    ls.server.visuals_dirty = true
+                }
+                ls.server.world.scanners.insert(dp, move st)
+            }
+        }
+    }
+
+    // 4. Projectors
+    if !ls.server.world.projectors.is_empty() {
+        let kv: [DimPos] = ls.server.world.projectors.keys_view()
+        let keys: Vec<DimPos> = Vec.with_capacity<DimPos>(kv.len())
+        let i: u64 = 0u64
+        while i < kv.len() { keys.push(kv[i]); i += 1u64 }
+        i = 0u64
+        while i < keys.len() {
+            let dp: DimPos = keys[i]; i += 1u64
+            if ls.server.world.projectors.remove(dp) is .Some(st) {
+                let (d, v) = tick_projector(cfg, dp, mut st)
+                if d { any_dirty = true }
+                if v { ls.server.visuals_dirty = true }
+                ls.server.world.projectors.insert(dp, move st)
+            }
+        }
+    }
+
+    // 5. Movers
+    if tick_movers(mut ls.server, mut ls.catalog, tick) {
+        any_dirty = true
+        ls.server.visuals_dirty = true
+    }
+
+    if any_dirty {
+        ls.server.world.dirty = true
+        marrow.Save.mark_dirty()
+    }
+
+    // Periodic GUI refresh (every 10 ticks) & dirty 3D visual broadcast.
+    if ls.server.visuals_dirty && (tick - ls.server.last_sync_tick >= 4u64 || ls.server.last_sync_tick == 0u64) {
+        ls.server.visuals_dirty = false
+        ls.server.last_sync_tick = tick
+        broadcast_visuals(mut ls.server, mut ls.catalog, 0u32, tick)
+    }
+    if (tick % 10u64) == 0u64 && !ls.server.sessions.is_empty() {
+        let sk: [u32] = ls.server.sessions.keys_view()
+        let pids: Vec<u32> = Vec.with_capacity<u32>(sk.len())
+        let i: u64 = 0u64
+        while i < sk.len() { pids.push(sk[i]); i += 1u64 }
+        i = 0u64
+        while i < pids.len() {
+            let pid: u32 = pids[i]; i += 1u64
+            let sid: u16 = match ls.server.sessions.get_view(pid) { .Some(s) => s.screen_id, .None => 0u16 }
+            if sid == SCREEN_BUILDER || sid == SCREEN_SHIELD || sid == SCREEN_SCANNER || sid == SCREEN_PROJECTOR || sid == SCREEN_MOVER_CTRL {
+                send_session_gui(mut ls.server, mut ls.catalog, pid, false)
+            }
+        }
+    }
+}
+
+// --- PortBus (`.PortIo`) & Custom Crafting (`.CraftEval`) ---
+
+priv fn port_io_energy(req: marrow.PortIoRequest, mut energy: i64, max_rf: i64, max_rx: i64) -> (bool, i64) {
+    if req.op == marrow.PORT_IO_OP_INSERT && req.amount > 0i64 {
+        let room: i64 = if max_rf > energy { max_rf - energy } else { 0i64 }
+        let lim: i64 = if max_rx < room { max_rx } else { room }
+        let mv: i64 = if req.amount < lim { req.amount } else { lim }
+        if mv > 0i64 && !req.simulate { energy += mv; return (true, mv) }
+        return (false, mv)
+    }
+    (false, 0i64)
+}
+
+priv fn port_io_slots(req: marrow.PortIoRequest, screen_id: u16, mut slots: Vec<SavedStack>) -> (bool, bool, i64, Vec<marrow.PortSlotView>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let views: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+    let total: u32 = slots.len().to_u32()
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let max_n: u32 = if req.amount <= 0i64 { total } else if req.amount > 64i64 { 64u32 } else { req.amount.to_u32() }
+        let idx: u32 = req.slot_start
+        while idx < total && views.len().to_u32() < max_n {
+            let s: SavedStack = slots[idx.to_u64()].clone_stack()
+            let sn: SlotSnap = saved_to_snap(mut s)
+            slots[idx.to_u64()] = move s
+            let cap: i64 = if sn.item_hash != 0u64 { max_stack_for(sn.item_hash, sn.meta_id).to_i64() } else { 64i64 }
+            views.push(marrow.PortSlotView {
+                resource_hash: sn.item_hash, amount: sn.count.to_i64(), capacity: cap, meta_id: sn.meta_id, flags: marrow.PORT_FLAG_FILTERED,
+            })
+            idx += 1u32
+        }
+        return (true, false, total.to_i64(), views)
+    }
+    if req.amount <= 0i64 { return (false, false, 0i64, views) }
+    let want: u32 = clamp_i64(req.amount, 1i64, 64i64).to_u32()
+    let moved: u32 = 0u32
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < slots.len() && moved < want {
+        if req.slot_start != marrow.PORT_IO_SLOT_ANY && req.slot_start.to_u64() != i { i += 1u64; continue }
+        if req.op == marrow.PORT_IO_OP_INSERT {
+            if machine_slot_accepts(screen_id, i, req.resource_hash) {
+                let cap: u32 = max_stack_for(req.resource_hash, req.meta_id)
+                let s: SavedStack = slots[i].clone_stack()
+                let _ = saved_to_live(mut s)
+                if s.is_empty() || (s.item_hash == req.resource_hash && s.meta_id == req.meta_id) {
+                    let room: u32 = if cap > s.count { cap - s.count } else { 0u32 }
+                    let add: u32 = if want - moved < room { want - moved } else { room }
+                    if add > 0u32 {
+                        moved += add
+                        if !req.simulate {
+                            let sh: marrow.StackHandle = marrow.StackHandle {
+                                key: resource.key_from_bits(req.resource_hash), amount: (s.count + add).to_i64(), aux_val: req.meta_id.to_u64(),
+                            }
+                            slots[i] = saved_from_live(sh)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        } else if req.op == marrow.PORT_IO_OP_EXTRACT {
+            let s: SavedStack = slots[i].clone_stack()
+            let _ = saved_to_live(mut s)
+            if !s.is_empty() && (req.resource_hash == 0u64 || (s.item_hash == req.resource_hash && s.meta_id == req.meta_id)) {
+                let take: u32 = if want - moved < s.count { want - moved } else { s.count }
+                if take > 0u32 {
+                    moved += take
+                    if !req.simulate {
+                        if s.count > take { s.count -= take; slots[i] = move s } else { slots[i] = SavedStack.empty() }
+                        changed = true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    (false, changed, moved.to_i64(), views)
+}
+
+/// Dynamic `.PortIo` hook for all RFTools Builder item and energy endpoints.
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        let _ = marrow.port_io_reply_amount(0i64); return
+    }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let dp: DimPos = dpos(req.dim, req.x, req.y, req.z)
+    let cfg: RftbConfig = sl[0u64].server.cfg.clone_cfg()
+
+    if req.domain == marrow.PORT_DOMAIN_ENERGY {
+        let is_q: bool = req.op == marrow.PORT_IO_OP_QUERY
+        let cur_e: i64 = 0i64; let cap_e: i64 = 0i64; let moved: i64 = 0i64; let chg: bool = false; let found: bool = false
+        if sl[0u64].server.world.builders.remove(dp) is .Some(st) {
+            found = true; cap_e = cfg.builder_max_rf.to_i64()
+            let (c, m) = port_io_energy(req, mut st.energy, cap_e, cfg.builder_rf_per_tick.to_i64())
+            cur_e = st.energy; chg = c; moved = m
+            sl[0u64].server.world.builders.insert(dp, move st)
+        } else if sl[0u64].server.world.shields.remove(dp) is .Some(st) {
+            found = true; let (_mb, mr, rt, _df, _cf) = shield_tier_stats(cfg, st.tier); cap_e = mr
+            let (c, m) = port_io_energy(req, mut st.energy, mr, rt)
+            cur_e = st.energy; chg = c; moved = m
+            sl[0u64].server.world.shields.insert(dp, move st)
+        } else if sl[0u64].server.world.scanners.remove(dp) is .Some(st) {
+            found = true; cap_e = cfg.scanner_max_rf.to_i64()
+            let (c, m) = port_io_energy(req, mut st.energy, cap_e, cfg.scanner_rf_per_tick.to_i64())
+            cur_e = st.energy; chg = c; moved = m
+            sl[0u64].server.world.scanners.insert(dp, move st)
+        } else if sl[0u64].server.world.projectors.remove(dp) is .Some(st) {
+            found = true; cap_e = cfg.projector_max_rf.to_i64()
+            let (c, m) = port_io_energy(req, mut st.energy, cap_e, cfg.projector_rf_per_tick.to_i64())
+            cur_e = st.energy; chg = c; moved = m
+            sl[0u64].server.world.projectors.insert(dp, move st)
+        } else if sl[0u64].server.world.mover_ctrls.remove(dp) is .Some(st) {
+            found = true; cap_e = cfg.mover_max_rf.to_i64()
+            let (c, m) = port_io_energy(req, mut st.energy, cap_e, cfg.mover_rf_per_tick.to_i64())
+            cur_e = st.energy; chg = c; moved = m
+            sl[0u64].server.world.mover_ctrls.insert(dp, move st)
+        }
+        if chg { sl[0u64].server.world.dirty = true; marrow.Save.mark_dirty() }
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        if is_q && found {
+            let v: [marrow.PortSlotView; 1] = [marrow.PortSlotView {
+                resource_hash: id_hash(ENERGY_FE_ID), amount: cur_e, capacity: cap_e, meta_id: 0u32, flags: 0u32,
+            }]
+            let _ = marrow.port_io_reply_slots(1u32, v)
+        } else {
+            let _ = marrow.port_io_reply_amount(moved)
+        }
+        return
+    }
+
+    if req.domain == marrow.PORT_DOMAIN_ITEM {
+        let is_q: bool = false; let chg: bool = false; let val: i64 = 0i64
+        let views: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        if sl[0u64].server.world.builders.remove(dp) is .Some(st) {
+            let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(2u64)
+            ms.push(st.slot_card.clone_stack()); ms.push(st.slot_filter.clone_stack())
+            let (q, c, v, vw) = port_io_slots(req, SCREEN_BUILDER, mut ms)
+            is_q = q; chg = c; val = v; views = move vw
+            if c { st.slot_card = ms[0u64].clone_stack(); st.slot_filter = ms[1u64].clone_stack(); st.box_valid = false }
+            sl[0u64].server.world.builders.insert(dp, move st)
+        } else if sl[0u64].server.world.shields.remove(dp) is .Some(st) {
+            let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(3u64)
+            ms.push(st.slot_camo.clone_stack()); ms.push(st.slot_shape.clone_stack()); ms.push(st.slot_shard.clone_stack())
+            let (q, c, v, vw) = port_io_slots(req, SCREEN_SHIELD, mut ms)
+            is_q = q; chg = c; val = v; views = move vw
+            if c { st.slot_camo = ms[0u64].clone_stack(); st.slot_shape = ms[1u64].clone_stack(); st.slot_shard = ms[2u64].clone_stack() }
+            sl[0u64].server.world.shields.insert(dp, move st)
+        } else if sl[0u64].server.world.scanners.remove(dp) is .Some(st) {
+            let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(4u64)
+            ms.push(st.slot_in.clone_stack()); ms.push(st.slot_out.clone_stack()); ms.push(st.slot_filter.clone_stack()); ms.push(st.slot_modifier.clone_stack())
+            let (q, c, v, vw) = port_io_slots(req, SCREEN_SCANNER, mut ms)
+            is_q = q; chg = c; val = v; views = move vw
+            if c { st.slot_in = ms[0u64].clone_stack(); st.slot_out = ms[1u64].clone_stack(); st.slot_filter = ms[2u64].clone_stack(); st.slot_modifier = ms[3u64].clone_stack() }
+            sl[0u64].server.world.scanners.insert(dp, move st)
+        } else if sl[0u64].server.world.projectors.remove(dp) is .Some(st) {
+            let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(1u64)
+            ms.push(st.slot_card.clone_stack())
+            let (q, c, v, vw) = port_io_slots(req, SCREEN_PROJECTOR, mut ms)
+            is_q = q; chg = c; val = v; views = move vw
+            if c { st.slot_card = ms[0u64].clone_stack(); st.visual_rev += 1u32; sl[0u64].server.visuals_dirty = true }
+            sl[0u64].server.world.projectors.insert(dp, move st)
+        } else if sl[0u64].server.world.movers.remove(dp) is .Some(st) {
+            if !st.moving {
+                let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(1u64)
+                ms.push(st.slot_card.clone_stack())
+                let (q, c, v, vw) = port_io_slots(req, SCREEN_MOVER, mut ms)
+                is_q = q; chg = c; val = v; views = move vw
+                if c {
+                    st.slot_card = ms[0u64].clone_stack()
+                    hk_mover_repark(mut sl[0u64], dp, mut st)
+                    sl[0u64].server.visuals_dirty = true
+                }
+            }
+            sl[0u64].server.world.movers.insert(dp, move st)
+        } else if sl[0u64].server.world.vehicle_builders.remove(dp) is .Some(st) {
+            let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(2u64)
+            ms.push(st.slot_space.clone_stack()); ms.push(st.slot_vehicle.clone_stack())
+            let (q, c, v, vw) = port_io_slots(req, SCREEN_VEHICLE_BUILDER, mut ms)
+            is_q = q; chg = c; val = v; views = move vw
+            if c { st.slot_space = ms[0u64].clone_stack(); st.slot_vehicle = ms[1u64].clone_stack() }
+            sl[0u64].server.world.vehicle_builders.insert(dp, move st)
+        }
+        if chg { sl[0u64].server.world.dirty = true; marrow.Save.mark_dirty() }
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        if is_q { let _ = marrow.port_io_reply_slots(val.to_u32(), views.view_of()) }
+        else { let _ = marrow.port_io_reply_amount(val) }
+        return
+    }
+
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    let _ = marrow.port_io_reply_amount(0i64)
+}
+
+/// Custom crafting `.CraftEval` hook: evaluates all 17 component-preserving `mcjtylib:copy_components` recipes.
+pub fn on_craft_eval() needs { marrow.WorldWrite, marrow.Data } {
+    let .Some(ci) = marrow.WorldWrite.craft_input() else { return }
+    if ci.width != 3u8 || ci.height != 3u8 || ci.slots.len() < 9u64 { return }
+    let grid: [CraftCell; 9] = [CraftCell { item_hash: 0u64, meta_id: 0u32 }; 9]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let sh: marrow.StackHandle = ci.slots[i]
+        if !marrow.stack_handle_is_empty(sh) && sh.amount > 0i64 {
+            grid[i] = CraftCell { item_hash: sh.key.bits, meta_id: stack_meta_id(sh) }
+        }
+        i += 1u64
+    }
+    let tags: CraftTagFlags = craft_tag_flags_live(grid)
+    let .Some(m) = eval_copy_recipe(ci.recipe_hash, ci.width, ci.height, grid, tags) else { return }
+    let out_sh: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(m.out_hash), amount: 1i64, aux_val: m.out_meta.to_u64(),
+    }
+    let has_rem: bool = false
+    let rems: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    i = 0u64
+    while i < 9u64 {
+        if m.remainders[i] != 0u64 {
+            has_rem = true
+            rems[i] = marrow.StackHandle { key: resource.key_from_bits(m.remainders[i]), amount: 1i64, aux_val: 0u64 }
+        }
+        i += 1u64
+    }
+    if has_rem {
+        let _ = marrow.WorldWrite.set_craft_output(out_sh, rems)
+    } else {
+        let _ = marrow.WorldWrite.set_craft_output(out_sh, [])
+    }
+}
+
+// --- Networking ---
+
+/// Server-side C2S network receive hook (rate-limited, strictly validated).
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let buf: Vec<u8> = Vec.filled<u8>(NET_BUF_BYTES, 0u8)
+    let ch: u64 = net_ch_c2s()
+    let tick: u64 = marrow.Core.tick()
+    let iter: u32 = 0u32
+    while iter < 64u32 {
+        let .Some((sender_id, len)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else { break }
+        iter += 1u32
+        if sender_id == 0u32 || len.to_u64() > NET_BUF_BYTES { continue }
+        let rb: RateBucket = sl[0u64].server.rate.lookup(sender_id) ?? RateBucket { window_tick: tick, count: 0u32 }
+        let ok: bool = rate_allow(mut rb, tick)
+        sl[0u64].server.rate.insert(sender_id, rb)
+        if !ok { continue }
+        hk_c2s(mut sl[0u64], sender_id, buf[0u64..len.to_u64()], tick)
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client-side S2C network receive hook.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.WorldRead } {
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let buf: Vec<u8> = Vec.filled<u8>(NET_BUF_BYTES, 0u8)
+    let ch: u64 = net_ch_s2c()
+    let iter: u32 = 0u32
+    while iter < 128u32 {
+        let .Some((_src, len)) = marrow.Net.recv(ch, mut buf.view_of_mut()) else { break }
+        iter += 1u32
+        if len.to_u64() > NET_BUF_BYTES { continue }
+        hk_s2c(mut sl[0u64], buf[0u64..len.to_u64()])
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_s2c(mut ls: LiveState, src: [u8]) needs { marrow.Ui, marrow.WorldRead } {
+    apply_s2c_packet(mut ls.client, mut ls.catalog, src)
+}
+
+// --- Client hooks ---
+
+/// Client command hook (`/rftoolsbuilder` and `/rftoolsbuilder config`).
+pub fn on_client_command() -> bool needs { marrow.Core } {
+    let raw: str = marrow.Core.command_text().trim()
+    let s: str = if raw.starts_with("/") { raw[1u64..raw.len()].clone() } else { raw }
+    if s != "rftoolsbuilder" && s != "rftoolsbuilder config" { return false }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return true }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].client.cfg_draft = sl[0u64].client.cfg.clone_cfg()
+    sl[0u64].client.pending_open_screen = SCREEN_CONFIG
+    sl[0u64].client.pending_open_delay = 2u8
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    marrow.Core.cancel_event()
+    true
+}
+
+/// Screen lifecycle hook (`OPEN_CONFIG` from Mod Menu / MCAT).
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG { return }
+    let target: str = marrow.Core.command_text()
+    let is_self: bool = target.is_empty() || target == MOD_ID || ev.target_mod_hash == id_hash(MOD_ID)
+    if !is_self { return }
+    let .Some(lease) = marrow.state_claim<std.Box<LiveState>>(|| new_live_state_box()) else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].client.cfg_draft = sl[0u64].client.cfg.clone_cfg()
+    client_open_screen(mut sl[0u64].client, SCREEN_CONFIG, true)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client tick hook: advances animation tick, opens deferred config screen, polls `unmount_vehicle` keybind, and detects host screen close.
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].client.tick += 1u64
+
+    if sl[0u64].client.pending_open_screen != SCREEN_NONE {
+        if sl[0u64].client.pending_open_delay > 0u8 {
+            sl[0u64].client.pending_open_delay -= 1u8
+        } else {
+            let sid: u16 = sl[0u64].client.pending_open_screen
+            sl[0u64].client.pending_open_screen = SCREEN_NONE
+            client_open_screen(mut sl[0u64].client, sid, false)
+        }
+    }
+
+    if sl[0u64].client.screen_id != SCREEN_NONE {
+        if sl[0u64].client.open_grace_ticks > 0u8 {
+            sl[0u64].client.open_grace_ticks -= 1u8
+        } else if !marrow.Ui.gui_screen_open() || !is_rftb_screen_id(marrow.Ui.gui_screen_id()) {
+            let notify: bool = sl[0u64].client.screen_id != SCREEN_CONFIG
+            sl[0u64].client.screen_id = SCREEN_NONE
+            sl[0u64].client.cursor = SlotSnap.empty()
+            sl[0u64].client.text_focused = false
+            if notify {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+                b.push_byte(C2S_CLOSE_SCREEN)
+                let _ = send_c2s_bytes(b)
+            }
+        }
+    } else if marrow.Input.keybind_just_pressed(rftb_hash(KB_UNMOUNT_VEHICLE)) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+        b.push_byte(C2S_UNMOUNT)
+        let _ = send_c2s_bytes(b)
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client input hook: handles two-step `Escape` and `E` to close open mod screens.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].client.screen_id != SCREEN_NONE {
+        let esc: bool = marrow.Input.key_just_pressed(KEY_ESCAPE)
+        let ekey: bool = marrow.Input.key_just_pressed(KEY_E)
+        if esc && !sl[0u64].client.text_focused {
+            let notify: bool = sl[0u64].client.screen_id != SCREEN_CONFIG
+            client_close_screen(mut sl[0u64].client, notify)
+        } else if ekey && !sl[0u64].client.text_focused {
+            let notify: bool = sl[0u64].client.screen_id != SCREEN_CONFIG
+            client_close_screen(mut sl[0u64].client, notify)
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client tooltip hook.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES { return }
+    if (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
+    if !has_rftb_tooltip(ctx.item_hash) { return }
+    let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+    let cfg: RftbConfig = match marrow.state_try_claim<std.Box<LiveState>>() {
+        .Ready { lease } => {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            let c: RftbConfig = sl[0u64].client.cfg.clone_cfg()
+            marrow.state_release<std.Box<LiveState>>(move lease)
+            c
+        },
+        _ => RftbConfig.default(),
+    }
+    let lines: Vec<(str, u32)> = build_rftb_tooltip(ctx.item_hash, ctx.meta_id, cfg, shift)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let (txt, col) = (lines[i].0.clone(), lines[i].1)
+        let _ = marrow.Ui.tooltip_add_line(txt, col, 0u8)
+        i += 1u64
+    }
+}
+
+/// Client 3D world render hook.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.WorldRead } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    render_world_3d(mut sl[0u64].client)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Client 2D HUD / screen render hook.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_hud(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_mover_dispatch(mut ls: LiveState, cdp: DimPos, dst: Pos3, tick: u64) -> (bool, str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    mover_dispatch(ls.server.cfg, mut ls.server.world, mut ls.catalog, cdp, "", dst, tick)
+}
+
+priv fn hk_open_machine_gui(mut ls: LiveState, pid: u32, dp: DimPos, mk: MachineKind) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    open_machine_gui(mut ls.server, mut ls.catalog, pid, dp, mk)
+}
+
+priv fn hk_mover_repark(mut ls: LiveState, dp: DimPos, mut mv: MoverState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let inv_sid: u32 = ensure_inv_mover_sid(mut ls.server, mut ls.catalog)
+    mover_place_parked(inv_sid, mut ls.catalog, mut ls.server.world.mover_owner, dp, mut mv)
+}
+
+priv fn hk_c2s(mut ls: LiveState, pid: u32, src: [u8], tick: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    handle_c2s_packet(mut ls.server, mut ls.catalog, pid, src, tick)
+}
+
+priv fn hk_hud(mut ls: LiveState) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+    render_hud_gui(mut ls.client, mut ls.catalog)
+}

@@ -1,0 +1,1281 @@
+namespace rftoolsbuilder
+
+// Declarative MCNT content definitions, canonical identifiers, enums, screen IDs,
+// and constant helpers for the unofficial Marrow port of McJtyMods/RFToolsBuilder
+// (MIT, 26.3-10.0.4, commit 82f1eea36f546caf557a98153c8e539a19270393).
+
+/// Canonical mod ID and Minecraft resource namespace.
+pub const MOD_ID: str = "rftoolsbuilder"
+/// Creative tab registry path (`rftoolsbuilder:rftoolsbuilder`).
+pub const TAB_PATH: str = "rftoolsbuilder"
+/// Creative tab title translation key.
+pub const TAB_TITLE_KEY: str = "itemGroup.rftoolsbuilder"
+
+// --- 27 upstream blocks ---
+
+/// Builder machine block path.
+pub const BLK_BUILDER: str = "builder"
+/// Translucent preview/support block path (no BlockItem).
+pub const BLK_SUPPORT: str = "support_block"
+/// Space Chamber corner block path.
+pub const BLK_SPACE_CHAMBER: str = "space_chamber"
+/// Space Chamber Controller corner block path.
+pub const BLK_SPACE_CHAMBER_CONTROLLER: str = "space_chamber_controller"
+/// Shield Projector Tier 1 block path.
+pub const BLK_SHIELD_1: str = "shield_block1"
+/// Shield Projector Tier 2 block path.
+pub const BLK_SHIELD_2: str = "shield_block2"
+/// Shield Projector Tier 3 block path.
+pub const BLK_SHIELD_3: str = "shield_block3"
+/// Shield Projector Tier 4 block path.
+pub const BLK_SHIELD_4: str = "shield_block4"
+/// Blue Shield Template block path.
+pub const BLK_TEMPLATE_BLUE: str = "blue_shield_template_block"
+/// Red Shield Template block path.
+pub const BLK_TEMPLATE_RED: str = "red_shield_template_block"
+/// Green Shield Template block path.
+pub const BLK_TEMPLATE_GREEN: str = "green_shield_template_block"
+/// Yellow Shield Template block path.
+pub const BLK_TEMPLATE_YELLOW: str = "yellow_shield_template_block"
+/// Active solid-layer shielding block path (no BlockItem).
+pub const BLK_SHIELDING_SOLID: str = "shielding_solid"
+/// Active translucent-layer shielding block path (no BlockItem).
+pub const BLK_SHIELDING_TRANSLUCENT: str = "shielding_translucent"
+/// Active cutout-layer shielding block path (no BlockItem).
+pub const BLK_SHIELDING_CUTOUT: str = "shielding_cutout"
+/// Scanner machine block path.
+pub const BLK_SCANNER: str = "scanner"
+/// Composer machine block path.
+pub const BLK_COMPOSER: str = "composer"
+/// Projector machine block path.
+pub const BLK_PROJECTOR: str = "projector"
+/// Mover node block path.
+pub const BLK_MOVER: str = "mover"
+/// Mover Controller machine block path.
+pub const BLK_MOVER_CONTROLLER: str = "mover_controller"
+/// Vehicle Builder machine block path.
+pub const BLK_VEHICLE_BUILDER: str = "vehicle_builder"
+/// Invisible parked-vehicle collision block path (no BlockItem).
+pub const BLK_INVISIBLE_MOVER: str = "invisible_mover"
+/// Mover Control panel (page 1) block path.
+pub const BLK_MOVER_CONTROL_1: str = "mover_control"
+/// Mover Control panel (page 2) block path.
+pub const BLK_MOVER_CONTROL_2: str = "mover_control2"
+/// Mover Control panel (page 3) block path.
+pub const BLK_MOVER_CONTROL_3: str = "mover_control3"
+/// Mover Control panel (page 4) block path.
+pub const BLK_MOVER_CONTROL_4: str = "mover_control4"
+/// Mover Status panel block path.
+pub const BLK_MOVER_STATUS: str = "mover_status"
+
+// --- 16 upstream standalone items ---
+
+/// Space Chamber Card item path.
+pub const ITM_SPACE_CHAMBER_CARD: str = "space_chamber_card"
+/// Internal netherite-tier quarry harvesting tool (not in creative tab).
+pub const ITM_SUPER_HARVESTING_TOOL: str = "superharvestingtool"
+/// Default Shape Card item path.
+pub const ITM_SHAPE_DEF: str = "shape_card_def"
+/// Liquid-placing Shape Card item path.
+pub const ITM_SHAPE_LIQUID: str = "shape_card_liquid"
+/// Pump Shape Card item path (replaces source fluid with `quarryReplace`).
+pub const ITM_SHAPE_PUMP: str = "shape_card_pump"
+/// Clearing Pump Shape Card item path (leaves air).
+pub const ITM_SHAPE_PUMP_CLEAR: str = "shape_card_pump_clear"
+/// Quarry Shape Card item path.
+pub const ITM_SHAPE_QUARRY: str = "shape_card_quarry"
+/// Clearing Quarry Shape Card item path.
+pub const ITM_SHAPE_QUARRY_CLEAR: str = "shape_card_quarry_clear"
+/// Fortune Quarry Shape Card item path.
+pub const ITM_SHAPE_QUARRY_FORTUNE: str = "shape_card_quarry_fortune"
+/// Clearing Fortune Quarry Shape Card item path.
+pub const ITM_SHAPE_QUARRY_CLEAR_FORTUNE: str = "shape_card_quarry_clear_fortune"
+/// Silk Quarry Shape Card item path.
+pub const ITM_SHAPE_QUARRY_SILK: str = "shape_card_quarry_silk"
+/// Clearing Silk Quarry Shape Card item path.
+pub const ITM_SHAPE_QUARRY_CLEAR_SILK: str = "shape_card_quarry_clear_silk"
+/// Void Shape Card item path.
+pub const ITM_SHAPE_VOID: str = "shape_card_void"
+/// Vehicle Card item path.
+pub const ITM_VEHICLE_CARD: str = "vehicle_card"
+/// Vehicle Control Module item path.
+pub const ITM_VEHICLE_CONTROL_MODULE: str = "vehicle_control_module"
+/// Vehicle Status Module item path.
+pub const ITM_VEHICLE_STATUS_MODULE: str = "vehicle_status_module"
+
+// --- 5 standalone MIT RFToolsBase companion items ---
+
+/// Standalone Machine Frame item path (MIT RFToolsBase compatible).
+pub const ITM_MACHINE_FRAME: str = "machine_frame"
+/// Standalone Dimensional Shard item path (MIT RFToolsBase compatible).
+pub const ITM_DIMENSIONAL_SHARD: str = "dimensionalshard"
+/// Standalone Infused Diamond item path (MIT RFToolsBase compatible).
+pub const ITM_INFUSED_DIAMOND: str = "infused_diamond"
+/// Standalone Filter Module item path (MIT RFToolsBase compatible).
+pub const ITM_FILTER_MODULE: str = "filter_module"
+/// Standalone Smart Wrench item path (MIT RFToolsBase compatible).
+pub const ITM_SMART_WRENCH: str = "smartwrench"
+
+// --- Sound, keybind, tags, state props, MCP1 keys ---
+
+/// Looping Mover vehicle sound event path (`rftoolsbuilder:mover_loop`).
+pub const SND_MOVER_LOOP: str = "mover_loop"
+/// Full sound ID for `mover_loop`.
+pub const SND_MOVER_LOOP_FULL: str = "rftoolsbuilder:mover_loop"
+/// Full sound ID for Space Chamber bell chime.
+pub const SND_BELL_FULL: str = "minecraft:block.note_block.bell"
+/// Full sound ID for water vaporization in the Nether.
+pub const SND_FIZZ_FULL: str = "minecraft:block.fire.extinguish"
+
+/// Keybind category identifier (`key.category.rftoolsbuilder.keys`).
+pub const KEYBIND_CATEGORY: str = "rftoolsbuilder:keys"
+/// Keybind path for unmounting a moving Mover vehicle (default `\` = GLFW 92).
+pub const KB_UNMOUNT_VEHICLE: str = "unmount_vehicle"
+/// Default GLFW key code for backslash (`\`).
+pub const KEY_DEFAULT_UNMOUNT: u16 = 92u16
+
+/// Custom block-state property `status` (`ok,warn,error`) on `support_block`.
+pub const PROP_STATUS: str = "status"
+/// Custom block-state property `horizfacing` (`north,south,west,east`) on `mover_control*` / `mover_status`.
+pub const PROP_HORIZFACING: str = "horizfacing"
+/// Custom block-state property `render` (`invisible,shield,mimic,transp,solid`) on `shielding_*`.
+pub const PROP_RENDER: str = "render"
+/// Custom block-state property `tex` (`shield,stripes`) on `shielding_*`.
+pub const PROP_TEX: str = "tex"
+/// Custom block-state property `tile` (`0..=3`) on `shielding_*`.
+pub const PROP_TILE: str = "tile"
+/// Custom block-state property `opaque` (`false,true`) on `shielding_*`.
+pub const PROP_OPAQUE: str = "opaque"
+
+/// Block tag refusing Builder removal/quarry/void/move.
+pub const TAG_DONT_REMOVE_ME: str = "rftoolsbuilder:dontremoveme"
+/// Item tag for Machine Frames (includes optional `rftoolsbase:machine_frame`).
+pub const TAG_MACHINE_FRAMES: str = "rftoolsbuilder:machine_frames"
+/// Item tag for Dimensional Shards (includes optional `rftoolsbase:dimensionalshard`).
+pub const TAG_DIMENSIONAL_SHARDS: str = "rftoolsbuilder:dimensional_shards"
+/// Item tag for Infused Diamonds (includes optional `rftoolsbase:infused_diamond`).
+pub const TAG_INFUSED_DIAMONDS: str = "rftoolsbuilder:infused_diamonds"
+/// Common wrench item tag.
+pub const TAG_WRENCH: str = "c:tools/wrench"
+
+/// Canonical `MCP1` key for `ShapeCardData` (also carries `SpaceChamberCard` channel).
+pub const COMP_SHAPECARD: str = "rftoolsbuilder:shapecard_data"
+/// Canonical `MCP1` key for `FilterData` on `filter_module`.
+pub const COMP_FILTER: str = "rftoolsbuilder:filter_data"
+/// Canonical `MCP1` key for `WrenchData` on `smartwrench`.
+pub const COMP_WRENCH: str = "rftoolsbuilder:wrench_data"
+/// Canonical `MCP1` key for `VehicleData` on `vehicle_card`.
+pub const COMP_VEHICLE: str = "rftoolsbuilder:vehicle_data"
+/// Canonical `MCP1` key for `VehicleModuleData` on `vehicle_control_module` / `vehicle_status_module`.
+pub const COMP_VEHICLE_MODULE: str = "rftoolsbuilder:vehicle_module_data"
+/// Canonical `MCP1` key for preserved machine state on dismantled/broken machine BlockItems.
+pub const COMP_MACHINE: str = "rftoolsbuilder:machine_data"
+
+/// Player offhand slot index in Marrow's player inventory.
+pub const SLOT_OFFHAND: u16 = 40u16
+/// Number of main player inventory slots (`0..=35`, hotbar `0..=8`, main `9..=35`).
+pub const PLAYER_INV_SLOTS: u16 = 36u16
+/// Maximum Composer child shape-card slots.
+pub const COMPOSER_SLOTS: u64 = 9u64
+/// Maximum Filter Module ghost slots (`6 x 5 = 30`, matching RFToolsBase).
+pub const FILTER_SLOTS: u64 = 30u64
+/// Maximum dimension of a Mover vehicle (`16x16x16`, matching upstream `VehicleBuilderTileEntity.MAXDIM`).
+pub const VEHICLE_MAX_DIM: i32 = 16i32
+/// Maximum Mover network line-of-sight scan distance (matching upstream `MoverControllerTileEntity.MAXSCAN`).
+pub const MOVER_MAX_SCAN: i32 = 128i32
+/// Maximum lines per page on a Mover Control panel.
+pub const MOVER_LINES_PER_PAGE: u64 = 7u64
+/// Maximum server-authoritative reach distance squared for opening/editing a machine (`8.0^2`).
+pub const MAX_REACH_SQ: f64 = 64.0f64
+/// Maximum infusion value (matching McJtyLib `maxInfuse = 256`).
+pub const MAX_INFUSE: i32 = 256i32
+/// Default shield RGB color (`0x96FFC8`, matching upstream `ShieldData.DEFAULT`).
+pub const DEFAULT_SHIELD_COLOR: u32 = 0x96FFC8u32
+/// Canonical FE resource hash used on `PORT_DOMAIN_ENERGY`.
+pub const ENERGY_FE_ID: str = "marrow:fe"
+
+// --- Local screen IDs (0x5240..0x524F, 'R@'..) ---
+
+/// No mod screen open.
+pub const SCREEN_NONE: u16 = 0u16
+/// Builder GUI screen ID.
+pub const SCREEN_BUILDER: u16 = 0x5241u16
+/// Shape Card GUI screen ID.
+pub const SCREEN_SHAPE_CARD: u16 = 0x5242u16
+/// Space Chamber Details GUI screen ID.
+pub const SCREEN_CHAMBER_DETAILS: u16 = 0x5243u16
+/// Space Chamber Controller GUI screen ID.
+pub const SCREEN_CHAMBER_CTRL: u16 = 0x5244u16
+/// Shield Projector GUI screen ID.
+pub const SCREEN_SHIELD: u16 = 0x5245u16
+/// Scanner GUI screen ID.
+pub const SCREEN_SCANNER: u16 = 0x5246u16
+/// Composer GUI screen ID.
+pub const SCREEN_COMPOSER: u16 = 0x5247u16
+/// Projector GUI screen ID.
+pub const SCREEN_PROJECTOR: u16 = 0x5248u16
+/// Mover GUI screen ID.
+pub const SCREEN_MOVER: u16 = 0x5249u16
+/// Mover Controller GUI screen ID.
+pub const SCREEN_MOVER_CTRL: u16 = 0x524Au16
+/// Vehicle Builder GUI screen ID.
+pub const SCREEN_VEHICLE_BUILDER: u16 = 0x524Bu16
+/// Filter Module GUI screen ID.
+pub const SCREEN_FILTER: u16 = 0x524Cu16
+/// Mod Configuration GUI screen ID (`OPEN_CONFIG` and `/rftoolsbuilder config`).
+pub const SCREEN_CONFIG: u16 = 0x524Du16
+/// Handheld Vehicle Control / Status Module GUI screen ID.
+pub const SCREEN_VEHICLE_MODULE: u16 = 0x524Eu16
+
+// --- Void-material bitmask on ShapeCardData (7 upstream materials) ---
+
+/// Void `minecraft:stone` (and `#c:stones` when `tag_matching` is set).
+pub const VOID_STONE: u8 = 1u8 << 0u8
+/// Void `minecraft:cobblestone` (and `#c:cobblestones`).
+pub const VOID_COBBLE: u8 = 1u8 << 1u8
+/// Void `minecraft:dirt` and `minecraft:grass_block` (and `#minecraft:dirt`).
+pub const VOID_DIRT: u8 = 1u8 << 2u8
+/// Void `minecraft:sand` (and `#c:sands`).
+pub const VOID_SAND: u8 = 1u8 << 3u8
+/// Void `minecraft:gravel` (and `#c:gravels`).
+pub const VOID_GRAVEL: u8 = 1u8 << 4u8
+/// Void `minecraft:netherrack` (and `#c:netherracks`).
+pub const VOID_NETHERRACK: u8 = 1u8 << 5u8
+/// Void `minecraft:end_stone` (and `#c:end_stones`).
+pub const VOID_ENDSTONE: u8 = 1u8 << 6u8
+/// Mask of all valid `VOID_*` bits.
+pub const VOID_MASK: u8 = 0x7Fu8
+
+// --- ShieldFilter action bitmask ---
+
+/// Matching entities pass through without damage.
+pub const SHIELD_ACT_PASS: u8 = 0u8
+/// Matching entities are blocked by the shield.
+pub const SHIELD_ACT_SOLID: u8 = 1u8
+/// Matching entities take shield damage (combinable with `SHIELD_ACT_SOLID`).
+pub const SHIELD_ACT_DAMAGE: u8 = 2u8
+/// Mask of valid `SHIELD_ACT_*` bits.
+pub const SHIELD_ACT_MASK: u8 = 3u8
+
+// --- Enums ---
+
+/// All 16 upstream `Shape` variants (RFToolsBuilder `26.3-10.0.4`).
+@derive(Copy, Eq)
+pub enum ShapeKind {
+    /// Axis-aligned box.
+    Box
+    /// Upper half ellipsoid.
+    TopDome
+    /// Lower half ellipsoid.
+    BottomDome
+    /// Full ellipsoid / sphere.
+    Sphere
+    /// Open-ended vertical cylinder.
+    Cylinder
+    /// Vertical cylinder capped at top and bottom.
+    CappedCylinder
+    /// Stepped square pyramid (`FormulaPrism`).
+    Prism
+    /// Horizontal torus.
+    Torus
+    /// 3D heart surface.
+    Heart
+    /// Vertical cone.
+    Cone
+    /// Boolean composition of up to 9 child shape cards.
+    Composition
+    /// RLE-encoded world scan referenced by `scan_id`.
+    Scan
+    /// Extruded semicircular arch.
+    Arch
+    /// Pitched gable roof.
+    GableRoof
+    /// Vertical hexagonal prism.
+    HexagonalPrism
+    /// Sloped triangular wedge.
+    Wedge
+}
+
+/// Number of `ShapeKind` variants.
+pub const SHAPE_COUNT: u8 = 16u8
+
+/// Converts `ShapeKind` to its canonical `0..=15` ordinal.
+@budget(max_heap_allocs: 0)
+pub fn shape_to_u8(s: ShapeKind) -> u8 {
+    match s {
+        .Box => 0u8,
+        .TopDome => 1u8,
+        .BottomDome => 2u8,
+        .Sphere => 3u8,
+        .Cylinder => 4u8,
+        .CappedCylinder => 5u8,
+        .Prism => 6u8,
+        .Torus => 7u8,
+        .Heart => 8u8,
+        .Cone => 9u8,
+        .Composition => 10u8,
+        .Scan => 11u8,
+        .Arch => 12u8,
+        .GableRoof => 13u8,
+        .HexagonalPrism => 14u8,
+        .Wedge => 15u8,
+    }
+}
+
+/// Converts a `0..=15` ordinal to `ShapeKind`, returning `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn shape_from_u8(v: u8) -> Option<ShapeKind> {
+    match v {
+        0u8 => .Some(.Box),
+        1u8 => .Some(.TopDome),
+        2u8 => .Some(.BottomDome),
+        3u8 => .Some(.Sphere),
+        4u8 => .Some(.Cylinder),
+        5u8 => .Some(.CappedCylinder),
+        6u8 => .Some(.Prism),
+        7u8 => .Some(.Torus),
+        8u8 => .Some(.Heart),
+        9u8 => .Some(.Cone),
+        10u8 => .Some(.Composition),
+        11u8 => .Some(.Scan),
+        12u8 => .Some(.Arch),
+        13u8 => .Some(.GableRoof),
+        14u8 => .Some(.HexagonalPrism),
+        15u8 => .Some(.Wedge),
+        _ => .None,
+    }
+}
+
+/// Returns the upstream display label for `s`.
+@budget(max_heap_allocs: 0)
+pub fn shape_label(s: ShapeKind) -> str {
+    match s {
+        .Box => "Box",
+        .TopDome => "Top Dome",
+        .BottomDome => "Bottom Dome",
+        .Sphere => "Sphere",
+        .Cylinder => "Cylinder",
+        .CappedCylinder => "Capped Cylinder",
+        .Prism => "Prism",
+        .Torus => "Torus",
+        .Heart => "Heart",
+        .Cone => "Cone",
+        .Composition => "Composition",
+        .Scan => "Scan",
+        .Arch => "Arch",
+        .GableRoof => "Gable Roof",
+        .HexagonalPrism => "Hexagonal Prism",
+        .Wedge => "Wedge",
+    }
+}
+
+/// Boolean operation applied by a Composer child shape.
+@derive(Copy, Eq)
+pub enum ShapeOp {
+    /// Add (`+`) child shape.
+    Union
+    /// Subtract (`-`) child shape.
+    Subtract
+    /// Intersect (`^`) with previous shape.
+    Intersect
+}
+
+/// Axis swap rotation applied by a Composer child shape.
+@derive(Copy, Eq)
+pub enum ShapeRot {
+    /// No axis swap.
+    None
+    /// Swap Y and Z.
+    X
+    /// Swap X and Z.
+    Y
+    /// Swap X and Y.
+    Z
+}
+
+/// All 11 Shape Card item variants (plus `Space` and `None`).
+@derive(Copy, Eq)
+pub enum CardType {
+    /// No card or unrecognized item.
+    None
+    /// `space_chamber_card`.
+    Space
+    /// `shape_card_def`.
+    Shape
+    /// `shape_card_void`.
+    Void
+    /// `shape_card_quarry`.
+    Quarry
+    /// `shape_card_quarry_silk`.
+    QuarrySilk
+    /// `shape_card_quarry_fortune`.
+    QuarryFortune
+    /// `shape_card_quarry_clear`.
+    QuarryClear
+    /// `shape_card_quarry_clear_silk`.
+    QuarryClearSilk
+    /// `shape_card_quarry_clear_fortune`.
+    QuarryClearFortune
+    /// `shape_card_pump`.
+    Pump
+    /// `shape_card_pump_clear`.
+    PumpClear
+    /// `shape_card_liquid`.
+    Liquid
+}
+
+/// Returns `true` when `t` is any of the 6 quarry shape cards.
+@budget(max_heap_allocs: 0)
+pub fn card_is_quarry(t: CardType) -> bool {
+    match t {
+        .Quarry => true,
+        .QuarrySilk => true,
+        .QuarryFortune => true,
+        .QuarryClear => true,
+        .QuarryClearSilk => true,
+        .QuarryClearFortune => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `t` leaves air instead of `quarryReplace`.
+@budget(max_heap_allocs: 0)
+pub fn card_is_clearing(t: CardType) -> bool {
+    match t {
+        .QuarryClear => true,
+        .QuarryClearSilk => true,
+        .QuarryClearFortune => true,
+        .PumpClear => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `t` harvests with Silk Touch I.
+@budget(max_heap_allocs: 0)
+pub fn card_is_silk(t: CardType) -> bool {
+    t == .QuarrySilk || t == .QuarryClearSilk
+}
+
+/// Returns `true` when `t` harvests with Fortune III.
+@budget(max_heap_allocs: 0)
+pub fn card_is_fortune(t: CardType) -> bool {
+    t == .QuarryFortune || t == .QuarryClearFortune
+}
+
+/// Returns `true` when `t` is any of the 11 shape card items (excluding `Space` and `None`).
+@budget(max_heap_allocs: 0)
+pub fn card_is_shape(t: CardType) -> bool {
+    t != .None && t != .Space
+}
+
+/// Builder Space Chamber operating mode.
+@derive(Copy, Eq)
+pub enum BuilderMode {
+    /// Copy blocks from Space Chamber using adjacent inventory.
+    Copy
+    /// Move blocks (and optionally entities) from Space Chamber to Builder box.
+    Move
+    /// Swap blocks (and optionally entities) between Space Chamber and Builder box.
+    Swap
+    /// Move blocks (and optionally entities) from Builder box back to Space Chamber.
+    Back
+    /// Collect item entities and XP orbs inside the Builder box.
+    Collect
+}
+
+/// Builder Space Chamber anchor corner (exact 4 upstream `AnchorMode` values).
+@derive(Copy, Eq)
+pub enum AnchorMode {
+    /// Bottom-left / SW (`0`).
+    Sw
+    /// Bottom-right / SE (`90`).
+    Se
+    /// Top-left / NW (`180`).
+    Nw
+    /// Top-right / NE (`270`).
+    Ne
+}
+
+/// 90-degree horizontal rotation mode (`Builder` and `VehicleBuilder`).
+@derive(Copy, Eq)
+pub enum RotateMode {
+    /// 0 degrees.
+    Rot0
+    /// 90 degrees clockwise.
+    Rot90
+    /// 180 degrees.
+    Rot180
+    /// 270 degrees clockwise.
+    Rot270
+}
+
+/// McJtyLib machine redstone control mode.
+@derive(Copy, Eq)
+pub enum RedstoneMode {
+    /// Ignore redstone (always enabled).
+    Ignored
+    /// Enabled only when receiving no redstone signal.
+    Off
+    /// Enabled only when receiving a redstone signal (upstream default for Builder/Shield/Projector).
+    On
+}
+
+/// Returns `true` when a machine with `mode` and input `power` (`0..=15`) is enabled.
+@budget(max_heap_allocs: 0)
+pub fn redstone_enabled(mode: RedstoneMode, power: u8) -> bool {
+    match mode {
+        .Ignored => true,
+        .Off => power == 0u8,
+        .On => power > 0u8,
+    }
+}
+
+/// Upstream `BuilderTileEntityMode` for Space Chamber block-entity handling.
+@derive(Copy, Eq)
+pub enum TeMode {
+    /// Never move block entities.
+    Forbidden
+    /// Only move block entities in the configured whitelist.
+    Whitelist
+    /// Move all block entities except those in the configured blacklist.
+    Blacklist
+    /// Allow moving all block entities.
+    Allowed
+}
+
+/// Shield visual rendering mode (`ShieldRenderingMode`).
+@derive(Copy, Eq)
+pub enum ShieldRenderMode {
+    /// Invisible.
+    Invisible
+    /// Animated 4-tile forcefield texture.
+    Shield
+    /// Camouflage mimicking the block in `SLOT_BUFFER`.
+    Mimic
+    /// Flat translucent texture.
+    Transp
+    /// Flat solid texture.
+    Solid
+}
+
+/// Shield animated texture pattern (`ShieldTexture`).
+@derive(Copy, Eq)
+pub enum ShieldTex {
+    /// Default hex/grid shield (`shield`).
+    Shield
+    /// Animated diagonal rain stripes (`shieldstripes`).
+    Stripes
+}
+
+/// Shield damage attribution mode (`DamageTypeMode`).
+@derive(Copy, Eq)
+pub enum DamageMode {
+    /// Generic damage source.
+    Generic
+    /// Player-attributed damage (supports Dimensional Shard Looting bonus).
+    Player
+}
+
+/// Shield filter target entity category.
+@derive(Copy, Eq)
+pub enum ShieldFilterKind {
+    /// Matches all entities (`DefaultFilter`).
+    All
+    /// Matches hostile mobs (`HostileFilter`).
+    Hostile
+    /// Matches passive/non-hostile mobs (`AnimalFilter`).
+    Passive
+    /// Matches all players or a single named player (`PlayerFilter`).
+    Player
+    /// Matches items / non-living entities (`ItemFilter`).
+    Item
+}
+
+/// Projector per-side redstone opcode (`ProjectorOpcode`).
+@derive(Copy, Eq)
+pub enum ProjectorOp {
+    /// Do nothing (`-`).
+    None
+    /// Turn projection on (`On`).
+    On
+    /// Turn projection off (`Off`).
+    Off
+    /// Refresh scan on rising pulse (`Scn`).
+    Scan
+    /// Gradually move vertical offset to target (`Ofs`).
+    Offset
+    /// Gradually rotate angle to target (`Rot`).
+    Rot
+    /// Gradually scale projection to target (`Scl`).
+    Scale
+    /// Enable grayscale (`Gr+`).
+    GrayOn
+    /// Disable grayscale (`Gr-`).
+    GrayOff
+}
+
+/// Support block status (`ok`, `warn`, `error`).
+@derive(Copy, Eq)
+pub enum SupportStatus {
+    /// Valid / clear (blue-white).
+    Ok
+    /// Warning / replaceable or caution (yellow).
+    Warn
+    /// Blocked / error (red).
+    Error
+}
+
+/// Machine kind discriminant for blocks tracked in `WorldData`.
+@derive(Copy, Eq)
+pub enum MachineKind {
+    /// `builder`.
+    Builder
+    /// `space_chamber_controller`.
+    ChamberCtrl
+    /// `shield_block1..4` (`tier` is `1..=4`).
+    Shield { pub tier: u8 }
+    /// `scanner`.
+    Scanner
+    /// `composer`.
+    Composer
+    /// `projector`.
+    Projector
+    /// `mover`.
+    Mover
+    /// `mover_controller`.
+    MoverCtrl
+    /// `vehicle_builder`.
+    VehicleBuilder
+}
+
+// --- Hash & classification helpers ---
+
+/// Computes canonical `xxh64("ns:path", 0)` for a full resource ID string.
+@budget(max_heap_allocs: 0)
+pub fn id_hash(full: str) -> u64 {
+    content.id_hash_full(full)
+}
+
+/// Computes canonical `xxh64("rftoolsbuilder:<path>", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn rftb_hash(path: str) -> u64 {
+    content.id_hash(MOD_ID, path)
+}
+
+/// Classifies an item `xxh64` into `CardType`.
+@budget(max_heap_allocs: 0)
+pub fn card_type_of(h: u64) -> CardType {
+    if h == 0u64 { return .None }
+    if h == rftb_hash(ITM_SPACE_CHAMBER_CARD) { return .Space }
+    if h == rftb_hash(ITM_SHAPE_DEF) { return .Shape }
+    if h == rftb_hash(ITM_SHAPE_VOID) { return .Void }
+    if h == rftb_hash(ITM_SHAPE_QUARRY) { return .Quarry }
+    if h == rftb_hash(ITM_SHAPE_QUARRY_SILK) { return .QuarrySilk }
+    if h == rftb_hash(ITM_SHAPE_QUARRY_FORTUNE) { return .QuarryFortune }
+    if h == rftb_hash(ITM_SHAPE_QUARRY_CLEAR) { return .QuarryClear }
+    if h == rftb_hash(ITM_SHAPE_QUARRY_CLEAR_SILK) { return .QuarryClearSilk }
+    if h == rftb_hash(ITM_SHAPE_QUARRY_CLEAR_FORTUNE) { return .QuarryClearFortune }
+    if h == rftb_hash(ITM_SHAPE_PUMP) { return .Pump }
+    if h == rftb_hash(ITM_SHAPE_PUMP_CLEAR) { return .PumpClear }
+    if h == rftb_hash(ITM_SHAPE_LIQUID) { return .Liquid }
+    .None
+}
+
+/// Classifies a block `xxh64` into `MachineKind`, if it is a stateful RFTools Builder machine.
+@budget(max_heap_allocs: 0)
+pub fn machine_kind_of(h: u64) -> Option<MachineKind> {
+    if h == 0u64 { return .None }
+    if h == rftb_hash(BLK_BUILDER) { return .Some(.Builder) }
+    if h == rftb_hash(BLK_SPACE_CHAMBER_CONTROLLER) { return .Some(.ChamberCtrl) }
+    if h == rftb_hash(BLK_SHIELD_1) { return .Some(.Shield { tier: 1u8 }) }
+    if h == rftb_hash(BLK_SHIELD_2) { return .Some(.Shield { tier: 2u8 }) }
+    if h == rftb_hash(BLK_SHIELD_3) { return .Some(.Shield { tier: 3u8 }) }
+    if h == rftb_hash(BLK_SHIELD_4) { return .Some(.Shield { tier: 4u8 }) }
+    if h == rftb_hash(BLK_SCANNER) { return .Some(.Scanner) }
+    if h == rftb_hash(BLK_COMPOSER) { return .Some(.Composer) }
+    if h == rftb_hash(BLK_PROJECTOR) { return .Some(.Projector) }
+    if h == rftb_hash(BLK_MOVER) { return .Some(.Mover) }
+    if h == rftb_hash(BLK_MOVER_CONTROLLER) { return .Some(.MoverCtrl) }
+    if h == rftb_hash(BLK_VEHICLE_BUILDER) { return .Some(.VehicleBuilder) }
+    .None
+}
+
+/// Returns `true` when `h` is one of the 3 `shielding_*` blocks.
+@budget(max_heap_allocs: 0)
+pub fn is_shielding_hash(h: u64) -> bool {
+    h == rftb_hash(BLK_SHIELDING_SOLID)
+        || h == rftb_hash(BLK_SHIELDING_TRANSLUCENT)
+        || h == rftb_hash(BLK_SHIELDING_CUTOUT)
+}
+
+/// Returns template color index `0..=3` (blue/red/green/yellow) for a shield template block hash.
+@budget(max_heap_allocs: 0)
+pub fn shield_template_color(h: u64) -> Option<u8> {
+    if h == rftb_hash(BLK_TEMPLATE_BLUE) { return .Some(0u8) }
+    if h == rftb_hash(BLK_TEMPLATE_RED) { return .Some(1u8) }
+    if h == rftb_hash(BLK_TEMPLATE_GREEN) { return .Some(2u8) }
+    if h == rftb_hash(BLK_TEMPLATE_YELLOW) { return .Some(3u8) }
+    .None
+}
+
+/// Returns the `rftoolsbuilder:*` block path for a shield projector tier `1..=4`.
+@budget(max_heap_allocs: 0)
+pub fn shield_tier_path(tier: u8) -> str {
+    match tier {
+        2u8 => BLK_SHIELD_2,
+        3u8 => BLK_SHIELD_3,
+        4u8 => BLK_SHIELD_4,
+        _ => BLK_SHIELD_1,
+    }
+}
+
+/// Returns `true` when `h` is a filter module (standalone or `rftoolsbase:filter_module`).
+@budget(max_heap_allocs: 0)
+pub fn is_filter_module_hash(h: u64) -> bool {
+    h == rftb_hash(ITM_FILTER_MODULE) || h == id_hash("rftoolsbase:filter_module")
+}
+
+/// Returns `true` when `h` is a dimensional shard (standalone or `rftoolsbase:dimensionalshard`).
+@budget(max_heap_allocs: 0)
+pub fn is_shard_hash(h: u64) -> bool {
+    h == rftb_hash(ITM_DIMENSIONAL_SHARD) || h == id_hash("rftoolsbase:dimensionalshard")
+}
+
+/// Returns `true` when `h` is a smart wrench (standalone or `rftoolsbase:smartwrench`).
+@budget(max_heap_allocs: 0)
+pub fn is_smart_wrench_hash(h: u64) -> bool {
+    h == rftb_hash(ITM_SMART_WRENCH) || h == id_hash("rftoolsbase:smartwrench")
+}
+
+/// Returns `true` when `h` is a single-stack RFTools Builder item.
+@budget(max_heap_allocs: 0)
+pub fn is_single_stack_rftb(h: u64) -> bool {
+    card_type_of(h) != .None
+        || h == rftb_hash(ITM_SUPER_HARVESTING_TOOL)
+        || h == rftb_hash(ITM_VEHICLE_CARD)
+        || h == rftb_hash(ITM_VEHICLE_CONTROL_MODULE)
+        || h == rftb_hash(ITM_VEHICLE_STATUS_MODULE)
+        || h == rftb_hash(ITM_FILTER_MODULE)
+        || h == rftb_hash(ITM_SMART_WRENCH)
+}
+
+/// Returns `true` when `h` is a `mover_control*` block, yielding its 0-based page (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn mover_control_page(h: u64) -> Option<u8> {
+    if h == rftb_hash(BLK_MOVER_CONTROL_1) { return .Some(0u8) }
+    if h == rftb_hash(BLK_MOVER_CONTROL_2) { return .Some(1u8) }
+    if h == rftb_hash(BLK_MOVER_CONTROL_3) { return .Some(2u8) }
+    if h == rftb_hash(BLK_MOVER_CONTROL_4) { return .Some(3u8) }
+    .None
+}
+
+/// Returns `true` when `h` is an RFTools Builder block or item that carries a custom tooltip.
+@budget(max_heap_allocs: 0)
+pub fn has_rftb_tooltip(h: u64) -> bool {
+    machine_kind_of(h).is_some()
+        || card_type_of(h) != .None
+        || shield_template_color(h).is_some()
+        || mover_control_page(h).is_some()
+        || h == rftb_hash(BLK_SPACE_CHAMBER)
+        || h == rftb_hash(BLK_MOVER_STATUS)
+        || h == rftb_hash(ITM_VEHICLE_CARD)
+        || h == rftb_hash(ITM_VEHICLE_CONTROL_MODULE)
+        || h == rftb_hash(ITM_VEHICLE_STATUS_MODULE)
+        || h == rftb_hash(ITM_FILTER_MODULE)
+        || h == rftb_hash(ITM_SMART_WRENCH)
+        || h == rftb_hash(ITM_MACHINE_FRAME)
+        || h == rftb_hash(ITM_DIMENSIONAL_SHARD)
+        || h == rftb_hash(ITM_INFUSED_DIAMOND)
+}
+
+/// Returns `true` when `h` is an operator-only or unbreakable vanilla block that must never be moved/quarried/voided.
+@budget(max_heap_allocs: 0)
+pub fn is_hard_denied_block(h: u64) -> bool {
+    h == id_hash("minecraft:bedrock")
+        || h == id_hash("minecraft:barrier")
+        || h == id_hash("minecraft:command_block")
+        || h == id_hash("minecraft:chain_command_block")
+        || h == id_hash("minecraft:repeating_command_block")
+        || h == id_hash("minecraft:structure_block")
+        || h == id_hash("minecraft:jigsaw")
+        || h == id_hash("minecraft:test_block")
+        || h == id_hash("minecraft:test_instance_block")
+        || h == id_hash("minecraft:end_portal")
+        || h == id_hash("minecraft:end_portal_frame")
+        || h == id_hash("minecraft:end_gateway")
+        || h == id_hash("minecraft:nether_portal")
+        || h == id_hash("minecraft:reinforced_deepslate")
+        || h == id_hash("minecraft:light")
+        || h == id_hash("minecraft:moving_piston")
+        || is_shielding_hash(h)
+        || h == rftb_hash(BLK_INVISIBLE_MOVER)
+}
+
+/// Returns the `0.0..=1.0` infusion factor for `infuse` (`0..=MAX_INFUSE`).
+@budget(max_heap_allocs: 0)
+pub fn infuse_factor(infuse: i32) -> f64 {
+    if infuse <= 0i32 { return 0.0f64 }
+    if infuse >= MAX_INFUSE { return 1.0f64 }
+    infuse.to_f64() / MAX_INFUSE.to_f64()
+}
+
+/// Clamps `v` to `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps `v` to `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// --- MCNT registration ---
+
+priv fn make_block_def(
+    hardness: f32,
+    blast_res: f32,
+    min_tier: u8,
+    tool_mask: u16,
+    render_layer: u8,
+    flags: u32,
+    state_bits: u16,
+    map_color: u32,
+) -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness,
+        blast_res,
+        light_level: 0u8,
+        min_tool_tier: min_tier,
+        tool_kind_mask: tool_mask,
+        render_layer,
+        flags,
+        state_bits,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color,
+    }
+}
+
+priv fn make_item_def(max_stack: u16, category: u8, energy_cap: u64, flags: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags,
+        block_id: 0u32,
+        model_id: 0u32,
+        tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+priv fn make_enum_prop(bit_width: u8, value_count: u16, default_val: u16) -> content.StatePropSpec {
+    content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_ENUM,
+        bit_width,
+        value_count,
+        min_val: 0i16,
+        default_val,
+    }
+}
+
+priv fn make_int_prop(bit_width: u8, value_count: u16, min_val: i16, default_val: u16) -> content.StatePropSpec {
+    content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_INT,
+        bit_width,
+        value_count,
+        min_val,
+        default_val,
+    }
+}
+
+priv fn make_bool_prop(default_val: u16) -> content.StatePropSpec {
+    content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_BOOL,
+        bit_width: 1u8,
+        value_count: 2u16,
+        min_val: 0i16,
+        default_val,
+    }
+}
+
+priv fn add_machine_block(
+    mut pack: content.ContentPackBuilder,
+    path: str,
+    state_bits: u16,
+    extra_flags: u32,
+    energy_cap: u64,
+) {
+    let flags: u32 = content.BLK_REQUIRES_TOOL | content.BLK_OPAQUE | extra_flags
+    pack.add_block(
+        MOD_ID,
+        path,
+        make_block_def(2.0f32, 6.0f32, 2u8, content.TOOL_PICKAXE, content.RENDER_SOLID, flags, state_bits, 0xA7A7A7u32),
+    )
+    let _ = pack.set_block_sound(MOD_ID, path, .Metal)
+    let ex: content.BlockExtras = content.block_extras_default()
+    ex.push_reaction = content.PUSH_IMMOVEABLE
+    let _ = pack.set_block_extras(MOD_ID, path, ex)
+    pack.add_item_in_tab(
+        MOD_ID,
+        path,
+        make_item_def(64u16, content.ITEM_BLOCK_ITEM, energy_cap, 0u32),
+        MOD_ID,
+        TAB_PATH,
+    )
+    if energy_cap > 0u64 {
+        let _ = pack.set_item_bar(
+            MOD_ID,
+            path,
+            component.KEY_ENERGY,
+            "",
+            energy_cap.to_u32(),
+            content.BAR_VIS_NOT_FULL,
+            content.BAR_COLOR_HSV_DURABILITY,
+            0u32,
+            0u8,
+        )
+    }
+}
+
+priv fn add_template_block(mut pack: content.ContentPackBuilder, path: str, map_color: u32) {
+    pack.add_block(
+        MOD_ID,
+        path,
+        make_block_def(
+            0.3f32,
+            0.3f32,
+            0u8,
+            0u16,
+            content.RENDER_TRANSLUCENT,
+            content.BLK_TICKLESS | content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT,
+            0u16,
+            map_color,
+        ),
+    )
+    let _ = pack.set_block_sound(MOD_ID, path, .Glass)
+    let ex: content.BlockExtras = content.block_extras_default()
+    ex.flags = content.MBLX_PROPAGATES_SKYLIGHT
+    let _ = pack.set_block_extras(MOD_ID, path, ex)
+    pack.add_item_in_tab(
+        MOD_ID,
+        path,
+        make_item_def(64u16, content.ITEM_BLOCK_ITEM, 0u64, 0u32),
+        MOD_ID,
+        TAB_PATH,
+    )
+}
+
+priv fn add_shielding_block(
+    mut pack: content.ContentPackBuilder,
+    path: str,
+    render_layer: u8,
+    props: [u64],
+) {
+    pack.add_block_with_state_props(
+        MOD_ID,
+        path,
+        make_block_def(
+            -1.0f32,
+            3600000.0f32,
+            2u8,
+            content.TOOL_PICKAXE,
+            render_layer,
+            content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT,
+            0u16,
+            0x96FFC8u32,
+        ),
+        props,
+    )
+    let _ = pack.set_block_sound(MOD_ID, path, .Glass)
+    let ex: content.BlockExtras = content.block_extras_default()
+    ex.flags = content.MBLX_ENTITY_INSIDE_EVENT | content.MBLX_PROPAGATES_SKYLIGHT
+    ex.push_reaction = content.PUSH_IMMOVEABLE
+    let _ = pack.set_block_extras(MOD_ID, path, ex)
+}
+
+priv fn add_mover_panel(mut pack: content.ContentPackBuilder, path: str, h_horiz: u64) {
+    let props: [u64; 1] = [h_horiz]
+    pack.add_block_with_state_props(
+        MOD_ID,
+        path,
+        make_block_def(
+            2.0f32,
+            6.0f32,
+            2u8,
+            content.TOOL_PICKAXE,
+            content.RENDER_SOLID,
+            content.BLK_REQUIRES_TOOL | content.BLK_OPAQUE | content.BLK_TICKLESS,
+            content.STATE_FACING_6,
+            0xA7A7A7u32,
+        ),
+        props,
+    )
+    let _ = pack.set_block_sound(MOD_ID, path, .Metal)
+    pack.add_item_in_tab(
+        MOD_ID,
+        path,
+        make_item_def(64u16, content.ITEM_BLOCK_ITEM, 0u64, 0u32),
+        MOD_ID,
+        TAB_PATH,
+    )
+}
+
+priv fn add_card_item(mut pack: content.ContentPackBuilder, path: str, extra_flags: u32) {
+    let flags: u32 = content.ITEM_CONSUME_USE_CLIENT | content.ITEM_USE_ON_HOOK | extra_flags
+    pack.add_item_in_tab(
+        MOD_ID,
+        path,
+        make_item_def(1u16, content.ITEM_PLAIN, 0u64, flags),
+        MOD_ID,
+        TAB_PATH,
+    )
+}
+
+/// Registers all 27 upstream blocks, 43 items (22 block-items, 16 upstream items,
+/// 5 standalone MIT RFToolsBase companion items), 1 creative tab, 1 sound event,
+/// 6 custom block-state properties, and 1 keybind into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // Custom block-state properties.
+    pack.add_state_prop(MOD_ID, PROP_STATUS, "ok,warn,error", make_enum_prop(2u8, 3u16, 0u16))
+    pack.add_state_prop(MOD_ID, PROP_HORIZFACING, "north,south,west,east", make_enum_prop(2u8, 4u16, 0u16))
+    pack.add_state_prop(MOD_ID, PROP_RENDER, "invisible,shield,mimic,transp,solid", make_enum_prop(3u8, 5u16, 1u16))
+    pack.add_state_prop(MOD_ID, PROP_TEX, "shield,stripes", make_enum_prop(1u8, 2u16, 0u16))
+    pack.add_state_prop(MOD_ID, PROP_TILE, "", make_int_prop(2u8, 4u16, 0i16, 0u16))
+    pack.add_state_prop(MOD_ID, PROP_OPAQUE, "", make_bool_prop(0u16))
+
+    let h_status: u64 = rftb_hash(PROP_STATUS)
+    let h_horiz: u64 = rftb_hash(PROP_HORIZFACING)
+    let shield_props: [u64; 4] = [
+        rftb_hash(PROP_RENDER),
+        rftb_hash(PROP_TEX),
+        rftb_hash(PROP_TILE),
+        rftb_hash(PROP_OPAQUE),
+    ]
+
+    // Creative tab (linked by id_hash, icon = rftoolsbuilder:builder).
+    pack.add_creative_tab_with_icon(
+        MOD_ID,
+        TAB_PATH,
+        TAB_TITLE_KEY,
+        content.CreativeTabDef {
+            id_hash: 0u64,
+            name_off: 0u32,
+            name_len: 0u32,
+            title_off: 0u32,
+            title_len: 0u32,
+            icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+            sort_order: 0u16,
+            flags: 0u16,
+        },
+        MOD_ID,
+        BLK_BUILDER,
+    )
+
+    // --- Builder module blocks (4) ---
+    add_machine_block(mut pack, BLK_BUILDER, content.STATE_FACING, 0u32, 1_000_000u64)
+
+    let sup_props: [u64; 1] = [h_status]
+    pack.add_block_with_state_props(
+        MOD_ID,
+        BLK_SUPPORT,
+        make_block_def(
+            0.0f32,
+            0.0f32,
+            0u8,
+            content.TOOL_PICKAXE,
+            content.RENDER_TRANSLUCENT,
+            content.BLK_REPLACEABLE | content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT | content.BLK_TICKLESS,
+            0u16,
+            0x6699FFu32,
+        ),
+        sup_props,
+    )
+    let _ = pack.set_block_sound(MOD_ID, BLK_SUPPORT, .Glass)
+    let sup_ex: content.BlockExtras = content.block_extras_default()
+    sup_ex.flags = content.MBLX_PROPAGATES_SKYLIGHT
+    let _ = pack.set_block_extras(MOD_ID, BLK_SUPPORT, sup_ex)
+
+    pack.add_block(
+        MOD_ID,
+        BLK_SPACE_CHAMBER,
+        make_block_def(
+            2.0f32,
+            6.0f32,
+            2u8,
+            content.TOOL_PICKAXE,
+            content.RENDER_CUTOUT,
+            content.BLK_REQUIRES_TOOL | content.BLK_TICKLESS,
+            0u16,
+            0x3366CCu32,
+        ),
+    )
+    let _ = pack.set_block_sound(MOD_ID, BLK_SPACE_CHAMBER, .Metal)
+    pack.add_item_in_tab(MOD_ID, BLK_SPACE_CHAMBER, make_item_def(64u16, content.ITEM_BLOCK_ITEM, 0u64, 0u32), MOD_ID, TAB_PATH)
+
+    pack.add_block(
+        MOD_ID,
+        BLK_SPACE_CHAMBER_CONTROLLER,
+        make_block_def(
+            2.0f32,
+            6.0f32,
+            2u8,
+            content.TOOL_PICKAXE,
+            content.RENDER_CUTOUT,
+            content.BLK_REQUIRES_TOOL,
+            0u16,
+            0x3366CCu32,
+        ),
+    )
+    let _ = pack.set_block_sound(MOD_ID, BLK_SPACE_CHAMBER_CONTROLLER, .Metal)
+    let scc_ex: content.BlockExtras = content.block_extras_default()
+    scc_ex.push_reaction = content.PUSH_IMMOVEABLE
+    let _ = pack.set_block_extras(MOD_ID, BLK_SPACE_CHAMBER_CONTROLLER, scc_ex)
+    pack.add_item_in_tab(MOD_ID, BLK_SPACE_CHAMBER_CONTROLLER, make_item_def(64u16, content.ITEM_BLOCK_ITEM, 0u64, 0u32), MOD_ID, TAB_PATH)
+
+    // --- Shield module blocks (11) ---
+    add_machine_block(mut pack, BLK_SHIELD_1, 0u16, content.BLK_ATTACK_INTERACT, 200_000u64)
+    add_machine_block(mut pack, BLK_SHIELD_2, 0u16, content.BLK_ATTACK_INTERACT, 200_000u64)
+    add_machine_block(mut pack, BLK_SHIELD_3, 0u16, content.BLK_ATTACK_INTERACT, 600_000u64)
+    add_machine_block(mut pack, BLK_SHIELD_4, 0u16, content.BLK_ATTACK_INTERACT, 1_200_000u64)
+
+    add_template_block(mut pack, BLK_TEMPLATE_BLUE, 0x334CB2u32)
+    add_template_block(mut pack, BLK_TEMPLATE_RED, 0x993333u32)
+    add_template_block(mut pack, BLK_TEMPLATE_GREEN, 0x667F33u32)
+    add_template_block(mut pack, BLK_TEMPLATE_YELLOW, 0xE5E533u32)
+
+    add_shielding_block(mut pack, BLK_SHIELDING_SOLID, content.RENDER_SOLID, shield_props)
+    add_shielding_block(mut pack, BLK_SHIELDING_TRANSLUCENT, content.RENDER_TRANSLUCENT, shield_props)
+    add_shielding_block(mut pack, BLK_SHIELDING_CUTOUT, content.RENDER_CUTOUT, shield_props)
+
+    // --- Scanner module blocks (3) ---
+    add_machine_block(mut pack, BLK_SCANNER, content.STATE_FACING, 0u32, 500_000u64)
+    add_machine_block(mut pack, BLK_COMPOSER, content.STATE_FACING, 0u32, 0u64)
+    add_machine_block(mut pack, BLK_PROJECTOR, content.STATE_FACING, 0u32, 500_000u64)
+
+    // --- Mover module blocks (9) ---
+    add_machine_block(mut pack, BLK_MOVER, 0u16, 0u32, 0u64)
+    add_machine_block(mut pack, BLK_MOVER_CONTROLLER, content.STATE_FACING_6, 0u32, 100_000u64)
+    add_machine_block(mut pack, BLK_VEHICLE_BUILDER, content.STATE_FACING_6, 0u32, 0u64)
+
+    pack.add_block(
+        MOD_ID,
+        BLK_INVISIBLE_MOVER,
+        make_block_def(
+            -1.0f32,
+            3600000.0f32,
+            0u8,
+            0u16,
+            content.RENDER_CUTOUT,
+            content.BLK_NO_SUFFOCATE | content.BLK_NO_REDSTONE_CONDUCT,
+            0u16,
+            0x000000u32,
+        ),
+    )
+    let _ = pack.set_block_sound(MOD_ID, BLK_INVISIBLE_MOVER, .Metal)
+    let im_ex: content.BlockExtras = content.block_extras_default()
+    im_ex.flags = content.MBLX_RANDOM_TICKS | content.MBLX_PROPAGATES_SKYLIGHT
+    im_ex.push_reaction = content.PUSH_IMMOVEABLE
+    let _ = pack.set_block_extras(MOD_ID, BLK_INVISIBLE_MOVER, im_ex)
+
+    add_mover_panel(mut pack, BLK_MOVER_CONTROL_1, h_horiz)
+    add_mover_panel(mut pack, BLK_MOVER_CONTROL_2, h_horiz)
+    add_mover_panel(mut pack, BLK_MOVER_CONTROL_3, h_horiz)
+    add_mover_panel(mut pack, BLK_MOVER_CONTROL_4, h_horiz)
+    add_mover_panel(mut pack, BLK_MOVER_STATUS, h_horiz)
+
+    // --- Upstream standalone items (16) ---
+    add_card_item(mut pack, ITM_SPACE_CHAMBER_CARD, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_DEF, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_VOID, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_QUARRY, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_QUARRY_CLEAR, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_QUARRY_FORTUNE, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_QUARRY_CLEAR_FORTUNE, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_QUARRY_SILK, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_QUARRY_CLEAR_SILK, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_PUMP, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_PUMP_CLEAR, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SHAPE_LIQUID, content.ITEM_USE_FIRST)
+
+    // Internal tool (not added to creative tab, matching upstream).
+    let sht: content.ItemDef = make_item_def(1u16, content.ITEM_TOOL, 0u64, 0u32)
+    sht.durability = 2031u32
+    sht.mining_speed = 9.0f32
+    sht.harvest_tier = 4u8
+    sht.attack_dmg = 5.0f32
+    sht.attack_speed = -2.8f32
+    sht.enchantability = 15u16
+    pack.add_item(MOD_ID, ITM_SUPER_HARVESTING_TOOL, sht)
+
+    pack.add_item_in_tab(MOD_ID, ITM_VEHICLE_CARD, make_item_def(1u16, content.ITEM_PLAIN, 0u64, 0u32), MOD_ID, TAB_PATH)
+    add_card_item(mut pack, ITM_VEHICLE_CONTROL_MODULE, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_VEHICLE_STATUS_MODULE, content.ITEM_USE_FIRST)
+
+    // --- Standalone MIT RFToolsBase companion items (5) ---
+    pack.add_item_in_tab(MOD_ID, ITM_MACHINE_FRAME, make_item_def(64u16, content.ITEM_PLAIN, 0u64, 0u32), MOD_ID, TAB_PATH)
+    pack.add_item_in_tab(MOD_ID, ITM_DIMENSIONAL_SHARD, make_item_def(64u16, content.ITEM_PLAIN, 0u64, 0u32), MOD_ID, TAB_PATH)
+    pack.add_item_in_tab(MOD_ID, ITM_INFUSED_DIAMOND, make_item_def(64u16, content.ITEM_PLAIN, 0u64, 0u32), MOD_ID, TAB_PATH)
+    add_card_item(mut pack, ITM_FILTER_MODULE, content.ITEM_USE_FIRST)
+    add_card_item(mut pack, ITM_SMART_WRENCH, content.ITEM_USE_FIRST | content.ITEM_CONSUME_USE_ON_CLIENT)
+
+    // --- Sound event: rftoolsbuilder:mover_loop ---
+    pack.add_sound(MOD_ID, SND_MOVER_LOOP, "subtitles.rftoolsbuilder.mover_loop", content.SoundDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        subtitle_off: 0u32,
+        subtitle_len: 0u32,
+        volume: 1.0f32,
+        pitch: 1.0f32,
+        range: 40.0f32,
+        flags: 0u32,
+    })
+
+    // --- Keybind: unmount_vehicle (default `\`) ---
+    pack.add_keybind(MOD_ID, KB_UNMOUNT_VEHICLE, KEYBIND_CATEGORY, content.KeybindDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        category_off: 0u32,
+        category_len: 0u32,
+        default_key: KEY_DEFAULT_UNMOUNT,
+        mod_mask: 0u16,
+        context: content.KEYCTX_INGAME,
+    })
+}

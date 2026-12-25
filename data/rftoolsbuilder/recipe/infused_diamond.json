@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "d": "minecraft:diamond",
+    "s": "#rftoolsbuilder:dimensional_shards"
+  },
+  "pattern": [
+    "sss",
+    "sds",
+    "sss"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:infused_diamond"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "replace": false,
+  "values": [
+    "rftoolsbuilder:dimensionalshard",
+    {
+      "id": "rftoolsbase:dimensionalshard",
+      "required": false
+    }
+  ]
+}

@@ -1,0 +1,1620 @@
+namespace rftoolsbuilder
+
+// Server-to-client GUI & 3D visual snapshot sync, client-side S2C decoder,
+// and strict server-authoritative C2S packet dispatcher.
+
+priv fn w_voxels(mut b: std.bytes.Bytes, vox: [(i16, i16, i16, u32)]) {
+    let n: u64 = if vox.len() > MAX_PKT_VOXELS { MAX_PKT_VOXELS } else { vox.len() }
+    b.push_u16_le(n.to_u16())
+    let i: u64 = 0u64
+    while i < n {
+        let (x, y, z, col) = vox[i]
+        w_i16(mut b, x); w_i16(mut b, y); w_i16(mut b, z)
+        b.push_u32_le(col)
+        i += 1u64
+    }
+}
+
+priv fn r_voxels(mut cat: BlockCatalog, src: [u8], mut c: Cur) -> Vec<(i16, i16, i16, u32)> needs { marrow.WorldRead } {
+    let n: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || n > MAX_PKT_VOXELS || c.off + n * 10u64 > src.len() {
+        c.bad = true
+        return Vec.new<(i16, i16, i16, u32)>()
+    }
+    let out: Vec<(i16, i16, i16, u32)> = Vec.with_capacity<(i16, i16, i16, u32)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let x: i16 = r_i16(src, mut c)
+        let y: i16 = r_i16(src, mut c)
+        let z: i16 = r_i16(src, mut c)
+        let col: u32 = resolve_voxel_color(mut cat, r_u32(src, mut c))
+        out.push((x, y, z, col))
+        i += 1u64
+    }
+    out
+}
+
+/// Closes `player_id`'s server-side `OpenSession` and refunds any carried cursor stack.
+pub fn close_player_session(mut srv: ServerState, player_id: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if srv.sessions.remove(player_id) is .Some(sess) {
+        if !sess.cursor.is_empty() {
+            give_or_drop_player(player_id, mut sess.cursor)
+        }
+    }
+}
+
+/// Closes all player sessions viewing machine `pos` (refunding cursors and sending `S2C_CLOSE_SCREEN`).
+pub fn close_sessions_at(mut srv: ServerState, pos: DimPos) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let kv: [u32] = srv.sessions.keys_view()
+    let pids: Vec<u32> = Vec.with_capacity<u32>(kv.len())
+    let i: u64 = 0u64
+    while i < kv.len() { pids.push(kv[i]); i += 1u64 }
+    i = 0u64
+    while i < pids.len() {
+        let pid: u32 = pids[i]
+        i += 1u64
+        let hit: bool = match srv.sessions.get_view(pid) {
+            .Some(s) => s.pos == pos && s.screen_id != SCREEN_FILTER && s.screen_id != SCREEN_CHAMBER_DETAILS && (s.screen_id != SCREEN_SHAPE_CARD || s.from_builder),
+            .None => false,
+        }
+        if hit {
+            close_player_session(mut srv, pid)
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            b.push_byte(S2C_CLOSE_SCREEN)
+            let _ = send_s2c_bytes(pid, b)
+        }
+    }
+}
+
+/// Sends a compact `S2C_CONFIG` snapshot to `player_id`.
+pub fn send_config_s2c(cfg: RftbConfig, player_id: u32) needs { marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_byte(S2C_CONFIG)
+    w_bool(mut b, cfg.free_energy)
+    w_i32(mut b, cfg.max_builder_dim)
+    w_i32(mut b, cfg.max_builder_offset)
+    w_i32(mut b, cfg.builder_rf_per_op)
+    w_i32(mut b, cfg.builder_rf_per_quarry)
+    w_i32(mut b, cfg.quarry_base_speed)
+    w_bool(mut b, cfg.allow_invisible_shield)
+    let _ = send_s2c_bytes(player_id, b)
+}
+
+/// Sends the GUI snapshot matching `player_id`'s currently open `OpenSession`.
+pub fn send_session_gui(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    player_id: u32,
+    open_now: bool,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(sess) = srv.sessions.remove(player_id) else { return }
+    let cur_snap: SlotSnap = saved_to_snap(mut sess.cursor)
+    let sid: u16 = sess.screen_id
+    let pos: DimPos = sess.pos
+    let islot: u16 = sess.item_slot
+    let from_b: bool = sess.from_builder
+    srv.sessions.insert(player_id, move sess)
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if sid == SCREEN_BUILDER {
+        let .Some(st) = srv.world.builders.remove(pos) else { return }
+        let s0: SlotSnap = saved_to_snap(mut st.slot_card)
+        let s1: SlotSnap = saved_to_snap(mut st.slot_filter)
+        b.push_byte(S2C_GUI_BUILDER)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_snap(mut b, cur_snap)
+        w_snap(mut b, s0)
+        w_snap(mut b, s1)
+        w_i64(mut b, st.energy)
+        w_i64(mut b, srv.cfg.builder_max_rf.to_i64())
+        w_i32(mut b, st.infuse)
+        b.push_byte(rs_to_u8(st.rs_mode))
+        b.push_byte(bmode_to_u8(st.mode))
+        b.push_byte(anchor_to_u8(st.anchor))
+        b.push_byte(rot_to_u8(st.rotate))
+        b.push_byte(pack_builder_flags(st))
+        b.push_u64_le(st.done_count)
+        b.push_u64_le(st.total_count)
+        w_bool(mut b, st.has_scan && st.was_enabled)
+        w_str(mut b, st.last_error, 128u64)
+        srv.world.builders.insert(pos, move st)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_SHAPE_CARD {
+        let chash: u64 = 0u64
+        let cd: ShapeCardData = if from_b {
+            match srv.world.builders.get_view(pos) {
+                .Some(st) => { chash = st.slot_card.item_hash; read_shape_card_saved(st.slot_card) },
+                .None => { return },
+            }
+        } else {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, islot)
+            chash = sh.key.bits
+            read_shape_card_live(stack_meta_id(sh))
+        }
+        let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 384u64)
+        b.push_byte(S2C_GUI_SHAPE_CARD)
+        w_bool(mut b, open_now)
+        w_bool(mut b, from_b)
+        w_dpos(mut b, pos)
+        b.push_u16_le(islot)
+        b.push_u64_le(chash)
+        w_shape_card(mut b, cd)
+        w_voxels(mut b, vox.view_of())
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_CHAMBER_CTRL {
+        let .Some(cc) = srv.world.chamber_ctrls.lookup(pos) else { return }
+        b.push_byte(S2C_GUI_CHAMBER_CTRL)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_i32(mut b, cc.channel)
+        w_bool(mut b, cc.valid)
+        w_pos3(mut b, cc.min_c)
+        w_pos3(mut b, cc.max_c)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_CHAMBER_DETAILS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, islot)
+        let cd: ShapeCardData = read_shape_card_live(stack_meta_id(sh))
+        let ch: ChamberChannel = srv.world.chambers.lookup(cd.channel) ?? ChamberChannel {
+            channel: cd.channel, dim: 0i32, min_c: pos3(0i32,0i32,0i32), max_c: pos3(0i32,0i32,0i32), valid: false,
+        }
+        let rows: Vec<ChamberDetailRow> = collect_chamber_details(mut cat, srv.cfg, ch)
+        b.push_byte(S2C_GUI_CHAMBER_DETAILS)
+        w_bool(mut b, open_now)
+        w_i32(mut b, ch.channel)
+        w_bool(mut b, ch.valid)
+        w_i32(mut b, ch.dim)
+        w_pos3(mut b, ch.min_c)
+        w_pos3(mut b, ch.max_c)
+        let rn: u64 = if rows.len() > 128u64 { 128u64 } else { rows.len() }
+        b.push_u16_le(rn.to_u16())
+        let i: u64 = 0u64
+        while i < rn {
+            b.push_u64_le(rows[i].item_hash)
+            w_str(mut b, rows[i].label, 80u64)
+            b.push_u32_le(rows[i].count)
+            w_i64(mut b, rows[i].cost)
+            w_bool(mut b, rows[i].is_entity)
+            i += 1u64
+        }
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_SHIELD {
+        let .Some(st) = srv.world.shields.remove(pos) else { return }
+        let s0: SlotSnap = saved_to_snap(mut st.slot_camo)
+        let s1: SlotSnap = saved_to_snap(mut st.slot_shape)
+        let s2: SlotSnap = saved_to_snap(mut st.slot_shard)
+        let (max_b, max_rf, _rt, _df, _cf) = shield_tier_stats(srv.cfg, st.tier)
+        let rft: i64 = shield_calc_rf_per_tick(srv.cfg, st)
+        b.push_byte(S2C_GUI_SHIELD)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_snap(mut b, cur_snap)
+        w_snap(mut b, s0); w_snap(mut b, s1); w_snap(mut b, s2)
+        b.push_byte(st.tier)
+        w_i64(mut b, st.energy)
+        w_i64(mut b, max_rf)
+        b.push_byte(rs_to_u8(st.rs_mode))
+        b.push_byte(shrm_to_u8(st.render_mode))
+        b.push_byte(shtex_to_u8(st.texture))
+        b.push_byte(dmg_to_u8(st.damage_mode))
+        w_bool(mut b, st.block_light)
+        b.push_u32_le(st.color)
+        w_bool(mut b, st.composed)
+        w_bool(mut b, st.active)
+        b.push_u32_le(st.blocks.len().to_u32())
+        b.push_u32_le(max_b.to_u32())
+        w_i64(mut b, rft)
+        w_str(mut b, st.status, 96u64)
+        let fn_c: u64 = if st.filters.len() > MAX_SHIELD_FILTERS { MAX_SHIELD_FILTERS } else { st.filters.len() }
+        b.push_byte(fn_c.to_u8())
+        let i: u64 = 0u64
+        while i < fn_c {
+            b.push_byte(sfk_to_u8(st.filters[i].kind))
+            b.push_byte(st.filters[i].action)
+            w_str(mut b, st.filters[i].player_name, MAX_NAME_BYTES)
+            i += 1u64
+        }
+        srv.world.shields.insert(pos, move st)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_SCANNER {
+        let .Some(st) = srv.world.scanners.remove(pos) else { return }
+        let s0: SlotSnap = saved_to_snap(mut st.slot_in)
+        let s1: SlotSnap = saved_to_snap(mut st.slot_out)
+        let s2: SlotSnap = saved_to_snap(mut st.slot_filter)
+        let s3: SlotSnap = saved_to_snap(mut st.slot_modifier)
+        let pcard: ShapeCardData = ShapeCardData.default()
+        pcard.shape = .Scan; pcard.solid = true; pcard.scan_id = st.scan_id; pcard.dim = st.data_dim
+        let vox: Vec<(i16, i16, i16, u32)> = if st.scan_id > 0i32 {
+            build_preview_voxels(mut cat, srv.world.scans, pcard, 384u64)
+        } else { Vec.new<(i16, i16, i16, u32)>() }
+        b.push_byte(S2C_GUI_SCANNER)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_snap(mut b, cur_snap)
+        w_snap(mut b, s0); w_snap(mut b, s1); w_snap(mut b, s2); w_snap(mut b, s3)
+        w_i64(mut b, st.energy)
+        w_i64(mut b, srv.cfg.scanner_max_rf.to_i64())
+        w_i32(mut b, st.scan_id)
+        w_pos3(mut b, st.data_dim)
+        w_pos3(mut b, st.data_offset)
+        w_i32(mut b, st.progress_pct)
+        w_str(mut b, st.status, 96u64)
+        w_voxels(mut b, vox.view_of())
+        srv.world.scanners.insert(pos, move st)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_COMPOSER {
+        let .Some(st) = srv.world.composers.remove(pos) else { return }
+        let so: SlotSnap = saved_to_snap(mut st.slot_out)
+        b.push_byte(S2C_GUI_COMPOSER)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_snap(mut b, cur_snap)
+        w_snap(mut b, so)
+        let i: u64 = 0u64
+        while i < COMPOSER_SLOTS {
+            let cs_i: SavedStack = st.cards[i].clone_stack()
+            let sn: SlotSnap = saved_to_snap(mut cs_i)
+            st.cards[i] = move cs_i
+            w_snap(mut b, sn)
+            b.push_u64_le(st.ghosts[i])
+            b.push_byte(op_to_u8(st.modifiers[i].op))
+            w_bool(mut b, st.modifiers[i].flip_y)
+            b.push_byte(srot_to_u8(st.modifiers[i].rot))
+            i += 1u64
+        }
+        let cd: ShapeCardData = composer_build_card(st)
+        let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 384u64)
+        w_voxels(mut b, vox.view_of())
+        srv.world.composers.insert(pos, move st)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_PROJECTOR {
+        let .Some(st) = srv.world.projectors.remove(pos) else { return }
+        let s0: SlotSnap = saved_to_snap(mut st.slot_card)
+        let vox: Vec<(i16, i16, i16, u32)> = if !st.slot_card.is_empty() {
+            build_preview_voxels(mut cat, srv.world.scans, read_shape_card_saved(st.slot_card), 384u64)
+        } else { Vec.new<(i16, i16, i16, u32)>() }
+        b.push_byte(S2C_GUI_PROJECTOR)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_snap(mut b, cur_snap)
+        w_snap(mut b, s0)
+        w_i64(mut b, st.energy)
+        w_i64(mut b, srv.cfg.projector_max_rf.to_i64())
+        b.push_byte(rs_to_u8(st.rs_mode))
+        w_i32(mut b, st.scale_int)
+        w_i32(mut b, st.offset_int)
+        w_i32(mut b, st.angle_int)
+        b.push_byte(pack_projector_flags(st))
+        let i: u64 = 0u64
+        while i < 4u64 {
+            b.push_byte(pop_to_u8(st.ops[i].op_on)); w_i32(mut b, st.ops[i].val_on)
+            b.push_byte(pop_to_u8(st.ops[i].op_off)); w_i32(mut b, st.ops[i].val_off)
+            i += 1u64
+        }
+        w_voxels(mut b, vox.view_of())
+        srv.world.projectors.insert(pos, move st)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_MOVER {
+        let .Some(st) = srv.world.movers.remove(pos) else { return }
+        let s0: SlotSnap = saved_to_snap(mut st.slot_card)
+        b.push_byte(S2C_GUI_MOVER)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_snap(mut b, cur_snap)
+        w_snap(mut b, s0)
+        w_str(mut b, st.name, MAX_NAME_BYTES)
+        b.push_byte(count_conn_bits(st.conn_mask))
+        w_pos3(mut b, st.offset)
+        w_bool(mut b, st.moving)
+        srv.world.movers.insert(pos, move st)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_MOVER_CTRL {
+        let .Some(mc) = srv.world.mover_ctrls.get_view(pos) else { return }
+        let rows: Vec<MoverNodeRow> = collect_mover_nodes(srv.world, pos)
+        b.push_byte(S2C_GUI_MOVER_CTRL)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_i64(mut b, mc.energy)
+        w_i64(mut b, srv.cfg.mover_max_rf.to_i64())
+        w_str(mut b, mc.status, 96u64)
+        b.push_byte(rows.len().to_u8())
+        let i: u64 = 0u64
+        while i < rows.len() {
+            w_pos3(mut b, rows[i].pos)
+            w_str(mut b, rows[i].name, MAX_NAME_BYTES)
+            w_pos3(mut b, rows[i].offset)
+            w_str(mut b, rows[i].vehicle, MAX_NAME_BYTES)
+            w_bool(mut b, rows[i].moving)
+            i += 1u64
+        }
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_VEHICLE_BUILDER {
+        let .Some(st) = srv.world.vehicle_builders.remove(pos) else { return }
+        let s0: SlotSnap = saved_to_snap(mut st.slot_space)
+        let s1: SlotSnap = saved_to_snap(mut st.slot_vehicle)
+        b.push_byte(S2C_GUI_VEHICLE_BUILDER)
+        w_bool(mut b, open_now)
+        w_dpos(mut b, pos)
+        w_snap(mut b, cur_snap)
+        w_snap(mut b, s0); w_snap(mut b, s1)
+        w_str(mut b, st.vehicle_name, MAX_NAME_BYTES)
+        b.push_byte(rot_to_u8(st.rotate))
+        w_str(mut b, st.status, 96u64)
+        srv.world.vehicle_builders.insert(pos, move st)
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_FILTER {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, islot)
+        let fd: FilterData = read_filter_live(stack_meta_id(sh))
+        let enc: Vec<u8> = encode_filter(fd)
+        b.push_byte(S2C_GUI_FILTER)
+        w_bool(mut b, open_now)
+        b.push_u16_le(islot)
+        w_bytes(mut b, enc.view_of())
+        let _ = send_s2c_bytes(player_id, b)
+        return
+    }
+    if sid == SCREEN_VEHICLE_MODULE {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, islot)
+        let is_ctrl: bool = sh.key.bits == rftb_hash(ITM_VEHICLE_CONTROL_MODULE)
+        let md: VehicleModuleData = read_vehicle_module_live(stack_meta_id(sh))
+        let ctrl_dp: DimPos = if md.bound {
+            if srv.world.mover_ctrls.contains(md.target) {
+                md.target
+            } else {
+                match srv.world.movers.get_view(md.target) {
+                    .Some(mv) => if mv.has_controller { dpos(md.target.dim, mv.controller.x, mv.controller.y, mv.controller.z) } else { md.target },
+                    .None => md.target,
+                }
+            }
+        } else { md.target }
+        let rows: Vec<MoverNodeRow> = if md.bound { collect_mover_nodes(srv.world, ctrl_dp) } else { Vec.new<MoverNodeRow>() }
+        b.push_byte(S2C_GUI_VEH_MOD)
+        w_bool(mut b, open_now)
+        w_bool(mut b, is_ctrl)
+        w_dpos(mut b, ctrl_dp)
+        b.push_u16_le(islot)
+        b.push_byte(rows.len().to_u8())
+        let i: u64 = 0u64
+        while i < rows.len() {
+            w_pos3(mut b, rows[i].pos)
+            w_str(mut b, rows[i].name, MAX_NAME_BYTES)
+            w_pos3(mut b, rows[i].offset)
+            w_str(mut b, rows[i].vehicle, MAX_NAME_BYTES)
+            w_bool(mut b, rows[i].moving)
+            i += 1u64
+        }
+        let _ = send_s2c_bytes(player_id, b)
+    }
+}
+
+/// Broadcasts all active 3D visual snapshots to `player_id` (or all online players when `player_id == 0`).
+pub fn broadcast_visuals(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    target_pid: u32,
+    tick: u64,
+) needs { marrow.WorldRead, marrow.Net } {
+    let pbuf: [u32; 64] = [0u32; 64]
+    let pcnt: u64 = if target_pid != 0u32 {
+        pbuf[0u64] = target_pid
+        1u64
+    } else {
+        let n: u32 = marrow.WorldRead.player_list(mut pbuf)
+        if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+    }
+    if pcnt == 0u64 { return }
+
+    // Clear stale client visuals on full sync.
+    let clr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    clr.push_byte(S2C_VIS_CLEAR)
+    let pi: u64 = 0u64
+    while pi < pcnt { let _ = send_s2c_bytes(pbuf[pi], clr); pi += 1u64 }
+
+    // Builders
+    let bk: [DimPos] = srv.world.builders.keys_view()
+    let i: u64 = 0u64
+    while i < bk.len() {
+        let dp: DimPos = bk[i]
+        i += 1u64
+        if srv.world.builders.get_view(dp) is .Some(st) {
+            let ct: CardType = card_type_of(st.slot_card.item_hash)
+            let l1: str = match ct {
+                .None => "",
+                .Space => match st.mode { .Copy => "Copy", .Move => "Move", .Swap => "Swap", .Back => "Back", .Collect => "Collect" },
+                .Shape => "Build (${shape_label(read_shape_card_saved(st.slot_card).shape)})",
+                .Void => "Void",
+                .Quarry => "Quarry",
+                .QuarryClear => "Quarry (Clear)",
+                .QuarrySilk => "Silk Quarry",
+                .QuarryClearSilk => "Silk (Clear)",
+                .QuarryFortune => "Fortune Quarry",
+                .QuarryClearFortune => "Fortune (Clear)",
+                .Pump => "Pump",
+                .PumpClear => "Pump (Clear)",
+                .Liquid => "Place Liquid",
+            }
+            let l2: str = if !st.last_error.is_empty() {
+                st.last_error.clone()
+            } else if st.has_scan && st.total_count > 0u64 {
+                "${st.done_count}/${st.total_count}"
+            } else if ct != .None && st.done_count > 0u64 {
+                "Done"
+            } else { "" }
+            if st.hilight_mode || !l1.is_empty() {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                b.push_byte(S2C_VIS_BUILDER)
+                w_dpos(mut b, dp)
+                w_bool(mut b, st.hilight_mode)
+                w_bool(mut b, st.box_valid)
+                w_pos3(mut b, st.min_box)
+                w_pos3(mut b, st.max_box)
+                w_bool(mut b, st.has_scan)
+                w_pos3(mut b, st.scan)
+                w_str(mut b, l1, 48u64)
+                w_str(mut b, l2, 64u64)
+                pi = 0u64
+                while pi < pcnt { let _ = send_s2c_bytes(pbuf[pi], b); pi += 1u64 }
+            }
+        }
+    }
+
+    // Shield mimics (only when active in Mimic mode)
+    let sk: [DimPos] = srv.world.shields.keys_view()
+    i = 0u64
+    while i < sk.len() {
+        let dp: DimPos = sk[i]
+        i += 1u64
+        if srv.world.shields.get_view(dp) is .Some(st) {
+            if st.active && st.render_mode == .Mimic && st.mimic_state_id != 0u32 && !st.blocks.is_empty() {
+                let n: u64 = if st.blocks.len() > 4096u64 { 4096u64 } else { st.blocks.len() }
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + n * 12u64)
+                b.push_byte(S2C_VIS_SHIELD)
+                w_dpos(mut b, dp)
+                b.push_u32_le(st.visual_rev)
+                b.push_u32_le(st.mimic_state_id)
+                b.push_u16_le(n.to_u16())
+                let j: u64 = 0u64
+                while j < n {
+                    let rb: RelShieldBlock = st.blocks[j]
+                    w_pos3(mut b, pos3(dp.x + rb.dx.to_i32(), dp.y + rb.dy.to_i32(), dp.z + rb.dz.to_i32()))
+                    j += 1u64
+                }
+                pi = 0u64
+                while pi < pcnt { let _ = send_s2c_bytes(pbuf[pi], b); pi += 1u64 }
+            }
+        }
+    }
+
+    // Projectors
+    let prk: [DimPos] = srv.world.projectors.keys_view()
+    i = 0u64
+    while i < prk.len() {
+        let dp: DimPos = prk[i]
+        i += 1u64
+        if srv.world.projectors.get_view(dp) is .Some(st) {
+            if st.projecting && !st.slot_card.is_empty() {
+                let cd: ShapeCardData = read_shape_card_saved(st.slot_card)
+                let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 512u64)
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + vox.len() * 10u64)
+                b.push_byte(S2C_VIS_PROJECTOR)
+                w_dpos(mut b, dp)
+                b.push_u32_le(st.visual_rev)
+                w_i32(mut b, st.scale_int)
+                w_i32(mut b, st.offset_int)
+                w_i32(mut b, st.angle_int)
+                b.push_byte(pack_projector_flags(st))
+                w_voxels(mut b, vox.view_of())
+                pi = 0u64
+                while pi < pcnt { let _ = send_s2c_bytes(pbuf[pi], b); pi += 1u64 }
+            }
+        }
+    }
+
+    // Movers holding a vehicle
+    let mk: [DimPos] = srv.world.movers.keys_view()
+    i = 0u64
+    while i < mk.len() {
+        let dp: DimPos = mk[i]
+        i += 1u64
+        if srv.world.movers.get_view(dp) is .Some(st) {
+            if !st.slot_card.is_empty() {
+                let vd: VehicleData = read_vehicle_saved(st.slot_card)
+                if !vd.blocks.is_empty() {
+                    let bn: u64 = if vd.blocks.len() > 2048u64 { 2048u64 } else { vd.blocks.len() }
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + bn * 8u64)
+                    b.push_byte(S2C_VIS_MOVER)
+                    w_dpos(mut b, dp)
+                    let nm: str = if st.name.is_empty() { "${dp.x},${dp.y},${dp.z}" } else { st.name.clone() }
+                    w_str(mut b, nm, MAX_NAME_BYTES)
+                    w_pos3(mut b, st.offset)
+                    w_bool(mut b, st.moving)
+                    w_pos3(mut b, st.dest)
+                    b.push_u64_le(st.duration_ticks)
+                    let prog: f32 = if st.moving && st.duration_ticks > 0u64 {
+                        let el: u64 = if tick >= st.start_tick { tick - st.start_tick } else { 0u64 }
+                        if el >= st.duration_ticks { 1.0f32 } else { (el.to_f64() / st.duration_ticks.to_f64()).to_f32() }
+                    } else { 0.0f32 }
+                    b.push_u32_le(prog.to_bits())
+                    w_str(mut b, vd.name, MAX_NAME_BYTES)
+                    w_str(mut b, st.final_dest_name, MAX_NAME_BYTES)
+                    b.push_u16_le(bn.to_u16())
+                    let j: u64 = 0u64
+                    while j < bn {
+                        let vb: VehicleBlock = vd.blocks[j]
+                        j += 1u64
+                        let pstr: str = vd.palette[vb.pal_idx.to_u64()].clone()
+                        let sid: u32 = cat_state_id(mut cat, pstr) ?? 0u32
+                        let col: u32 = pack_voxel_sid(sid)
+                        let bh: u64 = id_hash(state_base_name(pstr))
+                        let pk: u8 = match mover_control_page(bh) {
+                            .Some(pg) => pg + 1u8,
+                            .None => if bh == rftb_hash(BLK_MOVER_STATUS) { 5u8 } else { 0u8 },
+                        }
+                        b.push_byte(vb.rx); b.push_byte(vb.ry); b.push_byte(vb.rz)
+                        b.push_u32_le(col); b.push_byte(pk)
+                    }
+                    let stations: Vec<str> = Vec.new<str>()
+                    if st.has_controller {
+                        let rows: Vec<MoverNodeRow> = collect_mover_nodes(srv.world, dpos(dp.dim, st.controller.x, st.controller.y, st.controller.z))
+                        let r: u64 = 0u64
+                        while r < rows.len() && stations.len() < 16u64 {
+                            stations.push(rows[r].name.clone())
+                            r += 1u64
+                        }
+                    }
+                    b.push_byte(stations.len().to_u8())
+                    let s: u64 = 0u64
+                    while s < stations.len() { w_str(mut b, stations[s], 32u64); s += 1u64 }
+                    pi = 0u64
+                    while pi < pcnt { let _ = send_s2c_bytes(pbuf[pi], b); pi += 1u64 }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when `gid` is one of RFTools Builder's local `SCREEN_*` IDs.
+@budget(max_heap_allocs: 0)
+pub fn is_rftb_screen_id(gid: u32) -> bool {
+    gid >= SCREEN_BUILDER.to_u32() && gid <= SCREEN_VEHICLE_MODULE.to_u32()
+}
+
+/// Opens a local `MarrowScreen` on the client (reusing an already-open RFTools Builder screen for seamless switching).
+pub fn client_open_screen(mut cs: ClientState, screen_id: u16, over_menu: bool) needs { marrow.Ui } {
+    if cs.screen_id != screen_id {
+        cs.scroll_y = 0.0f32
+        cs.text_focused = false
+        cs.prev_dragging = false
+    }
+    let already_open: bool = cs.screen_id != SCREEN_NONE && marrow.Ui.gui_screen_open() && is_rftb_screen_id(marrow.Ui.gui_screen_id())
+    let ok: bool = if already_open {
+        true
+    } else if over_menu {
+        marrow.Ui.open_local_screen_ex(screen_id, marrow.SCREEN_FLAG_ALLOW_OVER_MENU)
+    } else {
+        marrow.Ui.open_local_screen(screen_id)
+    }
+    if ok {
+        cs.screen_id = screen_id
+        cs.open_grace_ticks = 8u8
+    }
+}
+
+/// Closes the client's open mod screen and notifies the server to refund any carried cursor.
+pub fn client_close_screen(mut cs: ClientState, notify_server: bool) needs { marrow.Ui, marrow.Net } {
+    if cs.screen_id != SCREEN_NONE {
+        cs.screen_id = SCREEN_NONE
+        cs.text_focused = false
+        cs.prev_dragging = false
+        cs.cursor = SlotSnap.empty()
+        let _ = marrow.Ui.close_local_screen()
+        if notify_server {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+            b.push_byte(C2S_CLOSE_SCREEN)
+            let _ = send_c2s_bytes(b)
+        }
+    }
+}
+
+/// Decodes and applies one S2C packet onto `cs`.
+pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) needs { marrow.Ui, marrow.WorldRead } {
+    let c: Cur = Cur.new()
+    let op: u8 = r_u8(src, mut c)
+    if c.bad { return }
+
+    if op == S2C_CLOSE_SCREEN {
+        cs.screen_id = SCREEN_NONE
+        cs.cursor = SlotSnap.empty()
+        cs.text_focused = false
+        let _ = marrow.Ui.close_local_screen()
+        return
+    }
+    if op == S2C_CONFIG {
+        let fe: bool = r_bool(src, mut c)
+        let md: i32 = r_i32(src, mut c)
+        let mo: i32 = r_i32(src, mut c)
+        let ro: i32 = r_i32(src, mut c)
+        let rq: i32 = r_i32(src, mut c)
+        let qs: i32 = r_i32(src, mut c)
+        let ai_s: bool = r_bool(src, mut c)
+        if !c.bad {
+            cs.cfg.free_energy = fe
+            cs.cfg.max_builder_dim = clamp_i32(md, 1i32, 512i32)
+            cs.cfg.max_builder_offset = clamp_i32(mo, 0i32, 2048i32)
+            cs.cfg.builder_rf_per_op = clamp_i32(ro, 0i32, CFG_INT_MAX)
+            cs.cfg.builder_rf_per_quarry = clamp_i32(rq, 0i32, CFG_INT_MAX)
+            cs.cfg.quarry_base_speed = clamp_i32(qs, 1i32, 256i32)
+            cs.cfg.allow_invisible_shield = ai_s
+        }
+        return
+    }
+    if op == S2C_VIS_CLEAR {
+        cs.vis_builders = Map.new<DimPos, ClientBuilderVis>()
+        if !cs.vis_shields.is_empty() { cs.mimics_dirty = true }
+        cs.vis_shields = Map.new<DimPos, ClientShieldVis>()
+        cs.vis_projectors = Map.new<DimPos, ClientProjectorVis>()
+        cs.vis_movers = Map.new<DimPos, ClientMoverVis>()
+        return
+    }
+    if op == S2C_VIS_BUILDER {
+        let dp: DimPos = r_dpos(src, mut c)
+        let hl: bool = r_bool(src, mut c)
+        let bv: bool = r_bool(src, mut c)
+        let mn: Pos3 = r_pos3(src, mut c)
+        let mx: Pos3 = r_pos3(src, mut c)
+        let hs: bool = r_bool(src, mut c)
+        let sc: Pos3 = r_pos3(src, mut c)
+        let l1: str = r_str(src, mut c, 48u64)
+        let l2: str = r_str(src, mut c, 64u64)
+        if !c.bad {
+            cs.vis_builders.insert(dp, ClientBuilderVis {
+                pos: dp, hilight: hl, box_valid: bv, min_box: mn, max_box: mx,
+                has_scan: hs, scan: sc, line1: l1, line2: l2,
+            })
+        }
+        return
+    }
+    if op == S2C_VIS_SHIELD {
+        let dp: DimPos = r_dpos(src, mut c)
+        let rev: u32 = r_u32(src, mut c)
+        let msid: u32 = r_u32(src, mut c)
+        let n: u64 = r_u16(src, mut c).to_u64()
+        if c.bad || n > 4096u64 || c.off + n * 12u64 > src.len() { return }
+        let bl: Vec<Pos3> = Vec.with_capacity<Pos3>(n)
+        let i: u64 = 0u64
+        while i < n { bl.push(r_pos3(src, mut c)); i += 1u64 }
+        if !c.bad {
+            cs.vis_shields.insert(dp, ClientShieldVis { pos: dp, rev, mimic_active: true, mimic_state_id: msid, blocks: move bl })
+            cs.mimics_dirty = true
+        }
+        return
+    }
+    if op == S2C_VIS_PROJECTOR {
+        let dp: DimPos = r_dpos(src, mut c)
+        let rev: u32 = r_u32(src, mut c)
+        let sc: i32 = r_i32(src, mut c)
+        let of: i32 = r_i32(src, mut c)
+        let an: i32 = r_i32(src, mut c)
+        let fl: u8 = r_u8(src, mut c)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        if !c.bad {
+            cs.vis_projectors.insert(dp, ClientProjectorVis {
+                pos: dp, rev, projecting: true, scale_int: sc, offset_int: of, angle_int: an,
+                auto_rotate: (fl & 1u8) != 0u8, scanline: (fl & 2u8) != 0u8, grayscale: (fl & 8u8) != 0u8,
+                card: ShapeCardData.default(), voxels: move vox,
+            })
+        }
+        return
+    }
+    if op == S2C_VIS_MOVER {
+        let dp: DimPos = r_dpos(src, mut c)
+        let nm: str = r_str(src, mut c, MAX_NAME_BYTES)
+        let of: Pos3 = r_pos3(src, mut c)
+        let mov: bool = r_bool(src, mut c)
+        let dst: Pos3 = r_pos3(src, mut c)
+        let dur: u64 = r_u64(src, mut c)
+        let prog: f32 = std.f32.from_bits(r_u32(src, mut c))
+        let vn: str = r_str(src, mut c, MAX_NAME_BYTES)
+        let dn: str = r_str(src, mut c, MAX_NAME_BYTES)
+        let bn: u64 = r_u16(src, mut c).to_u64()
+        if c.bad || bn > 2048u64 || c.off + bn * 8u64 > src.len() { return }
+        let bl: Vec<(u8, u8, u8, u32, u8)> = Vec.with_capacity<(u8, u8, u8, u32, u8)>(bn)
+        let i: u64 = 0u64
+        while i < bn {
+            let rx: u8 = r_u8(src, mut c); let ry: u8 = r_u8(src, mut c); let rz: u8 = r_u8(src, mut c)
+            let col: u32 = resolve_voxel_color(mut cat, r_u32(src, mut c)); let pk: u8 = r_u8(src, mut c)
+            bl.push((rx, ry, rz, col, pk))
+            i += 1u64
+        }
+        let sn: u64 = r_u8(src, mut c).to_u64()
+        if c.bad || sn > 16u64 { return }
+        let sts: Vec<str> = Vec.with_capacity<str>(sn)
+        i = 0u64
+        while i < sn { sts.push(r_str(src, mut c, 32u64)); i += 1u64 }
+        if !c.bad {
+            cs.vis_movers.insert(dp, ClientMoverVis {
+                pos: dp, name: nm, offset: of, moving: mov, dest: dst,
+                start_tick: 0u64, duration_ticks: dur,
+                sync_progress: if std.f32.is_finite(prog) { prog } else { 0.0f32 },
+                recv_client_tick: cs.tick, vehicle_name: vn, dest_name: dn,
+                blocks: move bl, stations: move sts,
+            })
+        }
+        return
+    }
+
+    // --- GUI packets ---
+    let open_now: bool = r_bool(src, mut c)
+    if op == S2C_GUI_BUILDER {
+        let dp: DimPos = r_dpos(src, mut c)
+        let cur: SlotSnap = r_snap(src, mut c)
+        let s0: SlotSnap = r_snap(src, mut c)
+        let s1: SlotSnap = r_snap(src, mut c)
+        let en: i64 = r_i64(src, mut c); let me: i64 = r_i64(src, mut c); let inf: i32 = r_i32(src, mut c)
+        let .Some(rsm) = rs_from_u8(r_u8(src, mut c)) else { return }
+        let .Some(bm) = bmode_from_u8(r_u8(src, mut c)) else { return }
+        let .Some(am) = anchor_from_u8(r_u8(src, mut c)) else { return }
+        let .Some(rm) = rot_from_u8(r_u8(src, mut c)) else { return }
+        let fl: u8 = r_u8(src, mut c)
+        let dn: u64 = r_u64(src, mut c); let tot: u64 = r_u64(src, mut c)
+        let run: bool = r_bool(src, mut c)
+        let err: str = r_str(src, mut c, 128u64)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_BUILDER) { return }
+        cs.screen_pos = dp; cs.cursor = cur
+        cs.slots.clear(); cs.slots.push(s0); cs.slots.push(s1)
+        cs.b_energy = en; cs.b_max_energy = me; cs.b_infuse = inf
+        cs.b_rs = rsm; cs.b_mode = bm; cs.b_anchor = am; cs.b_rotate = rm; cs.b_flags = fl
+        cs.b_done = dn; cs.b_total = tot; cs.b_running = run; cs.b_error = err
+        if open_now { client_open_screen(mut cs, SCREEN_BUILDER, false) }
+        return
+    }
+    if op == S2C_GUI_SHAPE_CARD {
+        let fb: bool = r_bool(src, mut c)
+        let dp: DimPos = r_dpos(src, mut c)
+        let sl: u16 = r_u16(src, mut c)
+        let ch: u64 = r_u64(src, mut c)
+        let cd: ShapeCardData = r_shape_card(src, mut c)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_SHAPE_CARD) { return }
+        cs.card_from_builder = fb; cs.screen_pos = dp; cs.screen_slot = sl; cs.card_hash = ch
+        cs.card_data = move cd; cs.gui_voxels = move vox
+        if open_now { client_open_screen(mut cs, SCREEN_SHAPE_CARD, false) }
+        return
+    }
+    if op == S2C_GUI_CHAMBER_CTRL {
+        let dp: DimPos = r_dpos(src, mut c)
+        let ch: i32 = r_i32(src, mut c); let vl: bool = r_bool(src, mut c)
+        let mn: Pos3 = r_pos3(src, mut c); let mx: Pos3 = r_pos3(src, mut c)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_CHAMBER_CTRL) { return }
+        cs.screen_pos = dp; cs.ch_channel = ch; cs.ch_valid = vl; cs.ch_min = mn; cs.ch_max = mx
+        if open_now { client_open_screen(mut cs, SCREEN_CHAMBER_CTRL, false) }
+        return
+    }
+    if op == S2C_GUI_CHAMBER_DETAILS {
+        let ch: i32 = r_i32(src, mut c); let vl: bool = r_bool(src, mut c); let dm: i32 = r_i32(src, mut c)
+        let mn: Pos3 = r_pos3(src, mut c); let mx: Pos3 = r_pos3(src, mut c)
+        let rn: u64 = r_u16(src, mut c).to_u64()
+        if c.bad || rn > 128u64 { return }
+        let rows: Vec<ChamberDetailRow> = Vec.with_capacity<ChamberDetailRow>(rn)
+        let i: u64 = 0u64
+        while i < rn {
+            let ih: u64 = r_u64(src, mut c); let lbl: str = r_str(src, mut c, 80u64)
+            let cnt: u32 = r_u32(src, mut c); let cost: i64 = r_i64(src, mut c); let ie: bool = r_bool(src, mut c)
+            rows.push(ChamberDetailRow { item_hash: ih, label: lbl, count: cnt, cost, is_entity: ie })
+            i += 1u64
+        }
+        if c.bad || (!open_now && cs.screen_id != SCREEN_CHAMBER_DETAILS) { return }
+        cs.ch_channel = ch; cs.ch_valid = vl; cs.ch_dim = dm; cs.ch_min = mn; cs.ch_max = mx
+        cs.ch_rows = move rows
+        if open_now { client_open_screen(mut cs, SCREEN_CHAMBER_DETAILS, false) }
+        return
+    }
+    if op == S2C_GUI_SHIELD {
+        let dp: DimPos = r_dpos(src, mut c)
+        let cur: SlotSnap = r_snap(src, mut c)
+        let s0: SlotSnap = r_snap(src, mut c); let s1: SlotSnap = r_snap(src, mut c); let s2: SlotSnap = r_snap(src, mut c)
+        let tier: u8 = r_u8(src, mut c)
+        let en: i64 = r_i64(src, mut c); let me: i64 = r_i64(src, mut c)
+        let .Some(rsm) = rs_from_u8(r_u8(src, mut c)) else { return }
+        let .Some(rm) = shrm_from_u8(r_u8(src, mut c)) else { return }
+        let .Some(tx) = shtex_from_u8(r_u8(src, mut c)) else { return }
+        let .Some(dm) = dmg_from_u8(r_u8(src, mut c)) else { return }
+        let lt: bool = r_bool(src, mut c); let col: u32 = r_u32(src, mut c)
+        let comp: bool = r_bool(src, mut c); let act: bool = r_bool(src, mut c)
+        let bc: u32 = r_u32(src, mut c); let mb: u32 = r_u32(src, mut c); let rft: i64 = r_i64(src, mut c)
+        let st_str: str = r_str(src, mut c, 96u64)
+        let fn_c: u64 = r_u8(src, mut c).to_u64()
+        if c.bad || fn_c > MAX_SHIELD_FILTERS { return }
+        let fls: Vec<ShieldFilter> = Vec.with_capacity<ShieldFilter>(fn_c)
+        let i: u64 = 0u64
+        while i < fn_c {
+            let .Some(fk) = sfk_from_u8(r_u8(src, mut c)) else { return }
+            let fa: u8 = r_u8(src, mut c)
+            let pn: str = r_str(src, mut c, MAX_NAME_BYTES)
+            fls.push(ShieldFilter { kind: fk, action: fa, player_name: pn })
+            i += 1u64
+        }
+        if c.bad || (!open_now && cs.screen_id != SCREEN_SHIELD) { return }
+        cs.screen_pos = dp; cs.cursor = cur
+        cs.slots.clear(); cs.slots.push(s0); cs.slots.push(s1); cs.slots.push(s2)
+        cs.sh_tier = tier; cs.b_energy = en; cs.b_max_energy = me; cs.b_rs = rsm
+        cs.sh_render = rm; cs.sh_tex = tx; cs.sh_dmg = dm; cs.sh_light = lt
+        if open_now || col != cs.sh_color { cs.sh_color_text = rgb_to_hex6(col) }
+        cs.sh_color = col; cs.sh_composed = comp; cs.sh_active = act
+        cs.sh_block_count = bc; cs.sh_max_blocks = mb; cs.sh_rf_tick = rft; cs.b_error = st_str
+        cs.sh_filters = move fls
+        if open_now { cs.sh_sel_filter = -1i32; client_open_screen(mut cs, SCREEN_SHIELD, false) }
+        return
+    }
+    if op == S2C_GUI_SCANNER {
+        let dp: DimPos = r_dpos(src, mut c); let cur: SlotSnap = r_snap(src, mut c)
+        let s0: SlotSnap = r_snap(src, mut c); let s1: SlotSnap = r_snap(src, mut c)
+        let s2: SlotSnap = r_snap(src, mut c); let s3: SlotSnap = r_snap(src, mut c)
+        let en: i64 = r_i64(src, mut c); let me: i64 = r_i64(src, mut c)
+        let sid: i32 = r_i32(src, mut c); let dm: Pos3 = r_pos3(src, mut c); let of: Pos3 = r_pos3(src, mut c)
+        let pr: i32 = r_i32(src, mut c); let st_str: str = r_str(src, mut c, 96u64)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_SCANNER) { return }
+        cs.screen_pos = dp; cs.cursor = cur
+        cs.slots.clear(); cs.slots.push(s0); cs.slots.push(s1); cs.slots.push(s2); cs.slots.push(s3)
+        cs.b_energy = en; cs.b_max_energy = me; cs.sc_scan_id = sid; cs.sc_dim = dm; cs.sc_offset = of
+        cs.sc_progress = pr; cs.b_error = st_str; cs.gui_voxels = move vox
+        if open_now { client_open_screen(mut cs, SCREEN_SCANNER, false) }
+        return
+    }
+    if op == S2C_GUI_COMPOSER {
+        let dp: DimPos = r_dpos(src, mut c); let cur: SlotSnap = r_snap(src, mut c)
+        let so: SlotSnap = r_snap(src, mut c)
+        let sls: Vec<SlotSnap> = Vec.with_capacity<SlotSnap>(10u64)
+        sls.push(so)
+        let gh: [u64; 9] = [0u64; 9]
+        let md: [ShapeModifier; 9] = [ShapeModifier.default(); 9]
+        let i: u64 = 0u64
+        while i < COMPOSER_SLOTS {
+            sls.push(r_snap(src, mut c))
+            gh[i] = r_u64(src, mut c)
+            let .Some(mop) = op_from_u8(r_u8(src, mut c)) else { return }
+            let fl: bool = r_bool(src, mut c)
+            let .Some(rt) = srot_from_u8(r_u8(src, mut c)) else { return }
+            md[i] = ShapeModifier { op: mop, flip_y: fl, rot: rt }
+            i += 1u64
+        }
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_COMPOSER) { return }
+        cs.screen_pos = dp; cs.cursor = cur; cs.slots = move sls
+        cs.cp_ghosts = gh; cs.cp_mods = md; cs.gui_voxels = move vox
+        if open_now { client_open_screen(mut cs, SCREEN_COMPOSER, false) }
+        return
+    }
+    if op == S2C_GUI_PROJECTOR {
+        let dp: DimPos = r_dpos(src, mut c); let cur: SlotSnap = r_snap(src, mut c)
+        let s0: SlotSnap = r_snap(src, mut c)
+        let en: i64 = r_i64(src, mut c); let me: i64 = r_i64(src, mut c)
+        let .Some(rsm) = rs_from_u8(r_u8(src, mut c)) else { return }
+        let sc: i32 = r_i32(src, mut c); let of: i32 = r_i32(src, mut c); let an: i32 = r_i32(src, mut c)
+        let fl: u8 = r_u8(src, mut c)
+        let ops: [ProjectorSideOp; 4] = [ProjectorSideOp.default(); 4]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let .Some(on) = pop_from_u8(r_u8(src, mut c)) else { return }
+            let von: i32 = r_i32(src, mut c)
+            let .Some(off) = pop_from_u8(r_u8(src, mut c)) else { return }
+            let voff: i32 = r_i32(src, mut c)
+            ops[i] = ProjectorSideOp { op_on: on, val_on: von, op_off: off, val_off: voff }
+            i += 1u64
+        }
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_PROJECTOR) { return }
+        cs.screen_pos = dp; cs.cursor = cur
+        cs.slots.clear(); cs.slots.push(s0)
+        cs.b_energy = en; cs.b_max_energy = me; cs.b_rs = rsm
+        cs.pr_scale = sc; cs.pr_offset = of; cs.pr_angle = an; cs.pr_flags = fl; cs.pr_ops = ops
+        cs.gui_voxels = move vox
+        if open_now { cs.pr_tab = 0u8; client_open_screen(mut cs, SCREEN_PROJECTOR, false) }
+        return
+    }
+    if op == S2C_GUI_MOVER {
+        let dp: DimPos = r_dpos(src, mut c); let cur: SlotSnap = r_snap(src, mut c); let s0: SlotSnap = r_snap(src, mut c)
+        let nm: str = r_str(src, mut c, MAX_NAME_BYTES); let cn: u8 = r_u8(src, mut c)
+        let of: Pos3 = r_pos3(src, mut c); let mov: bool = r_bool(src, mut c)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_MOVER) { return }
+        cs.screen_pos = dp; cs.cursor = cur; cs.slots.clear(); cs.slots.push(s0)
+        if open_now || !cs.text_focused { cs.mv_name = nm }
+        cs.mv_conns = cn; cs.mv_offset = of; cs.mv_moving = mov
+        if open_now { client_open_screen(mut cs, SCREEN_MOVER, false) }
+        return
+    }
+    if op == S2C_GUI_MOVER_CTRL {
+        let dp: DimPos = r_dpos(src, mut c)
+        let en: i64 = r_i64(src, mut c); let me: i64 = r_i64(src, mut c)
+        let st_str: str = r_str(src, mut c, 96u64)
+        let rn: u64 = r_u8(src, mut c).to_u64()
+        if c.bad || rn > 64u64 { return }
+        let rows: Vec<MoverNodeRow> = Vec.with_capacity<MoverNodeRow>(rn)
+        let i: u64 = 0u64
+        while i < rn {
+            let p: Pos3 = r_pos3(src, mut c); let nm: str = r_str(src, mut c, MAX_NAME_BYTES)
+            let of: Pos3 = r_pos3(src, mut c); let vn: str = r_str(src, mut c, MAX_NAME_BYTES)
+            let mv: bool = r_bool(src, mut c)
+            rows.push(MoverNodeRow { pos: p, name: nm, offset: of, vehicle: vn, moving: mv })
+            i += 1u64
+        }
+        if c.bad || (!open_now && cs.screen_id != SCREEN_MOVER_CTRL) { return }
+        cs.screen_pos = dp; cs.b_energy = en; cs.b_max_energy = me; cs.b_error = st_str; cs.mv_nodes = move rows
+        if open_now { cs.mv_sel_node = -1i32; cs.mv_sel_vehicle = ""; client_open_screen(mut cs, SCREEN_MOVER_CTRL, false) }
+        return
+    }
+    if op == S2C_GUI_VEHICLE_BUILDER {
+        let dp: DimPos = r_dpos(src, mut c); let cur: SlotSnap = r_snap(src, mut c)
+        let s0: SlotSnap = r_snap(src, mut c); let s1: SlotSnap = r_snap(src, mut c)
+        let nm: str = r_str(src, mut c, MAX_NAME_BYTES)
+        let .Some(rm) = rot_from_u8(r_u8(src, mut c)) else { return }
+        let st_str: str = r_str(src, mut c, 96u64)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_VEHICLE_BUILDER) { return }
+        cs.screen_pos = dp; cs.cursor = cur; cs.slots.clear(); cs.slots.push(s0); cs.slots.push(s1)
+        if open_now || !cs.text_focused { cs.mv_name = nm }
+        cs.b_rotate = rm; cs.b_error = st_str
+        if open_now { client_open_screen(mut cs, SCREEN_VEHICLE_BUILDER, false) }
+        return
+    }
+    if op == S2C_GUI_FILTER {
+        let sl: u16 = r_u16(src, mut c)
+        let raw: Vec<u8> = r_bytes(src, mut c, 4096u64)
+        if c.bad || (!open_now && cs.screen_id != SCREEN_FILTER) { return }
+        let .Some(fd) = decode_filter(raw.view_of()) else { return }
+        cs.screen_slot = sl; cs.fl_data = move fd
+        if open_now { client_open_screen(mut cs, SCREEN_FILTER, false) }
+        return
+    }
+    if op == S2C_GUI_VEH_MOD {
+        let is_ctrl: bool = r_bool(src, mut c)
+        let dp: DimPos = r_dpos(src, mut c)
+        let sl: u16 = r_u16(src, mut c)
+        let rn: u64 = r_u8(src, mut c).to_u64()
+        if c.bad || rn > 64u64 { return }
+        let rows: Vec<MoverNodeRow> = Vec.with_capacity<MoverNodeRow>(rn)
+        let i: u64 = 0u64
+        while i < rn {
+            let p: Pos3 = r_pos3(src, mut c); let nm: str = r_str(src, mut c, MAX_NAME_BYTES)
+            let of: Pos3 = r_pos3(src, mut c); let vn: str = r_str(src, mut c, MAX_NAME_BYTES)
+            let mv: bool = r_bool(src, mut c)
+            rows.push(MoverNodeRow { pos: p, name: nm, offset: of, vehicle: vn, moving: mv })
+            i += 1u64
+        }
+        if c.bad || (!open_now && cs.screen_id != SCREEN_VEHICLE_MODULE) { return }
+        cs.mv_mod_is_control = is_ctrl; cs.screen_pos = dp; cs.screen_slot = sl; cs.mv_nodes = move rows
+        if open_now { client_open_screen(mut cs, SCREEN_VEHICLE_MODULE, false) }
+    }
+}
+
+/// Validates and handles one server-authoritative C2S packet from `pid`.
+pub fn handle_c2s_packet(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    pid: u32,
+    src: [u8],
+    tick: u64,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    if pid == 0u32 || src.is_empty() { return }
+    let c: Cur = Cur.new()
+    let op: u8 = r_u8(src, mut c)
+    if c.bad { return }
+
+    if op == C2S_CLOSE_SCREEN {
+        close_player_session(mut srv, pid)
+        return
+    }
+    if op == C2S_UNMOUNT {
+        let _ = srv.want_unmount.insert(pid)
+        return
+    }
+    if op == C2S_CONFIG_SYNC {
+        // Require op perm_level >= 2 (or sole player in integrated singleplayer).
+        let perm: u8 = marrow.WorldRead.player_perm_level(pid)
+        let pbuf: [u32; 2] = [0u32; 2]
+        let pcnt: u32 = marrow.WorldRead.player_list(mut pbuf)
+        if perm < 2u8 && pcnt > 1u32 { return }
+        let fe: bool = r_bool(src, mut c)
+        let ro: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let rq: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let rl: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let qs: i32 = clamp_i32(r_i32(src, mut c), 1i32, 256i32)
+        let sb: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let sd: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let ai_s: bool = r_bool(src, mut c)
+        let su: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let pu: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let mm: i32 = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+        let qc: bool = r_bool(src, mut c)
+        let hud: bool = r_bool(src, mut c)
+        if c.bad { return }
+        srv.cfg.free_energy = fe
+        srv.cfg.builder_rf_per_op = ro
+        srv.cfg.builder_rf_per_quarry = rq
+        srv.cfg.builder_rf_per_liquid = rl
+        srv.cfg.quarry_base_speed = qs
+        srv.cfg.shield_rf_base = sb
+        srv.cfg.shield_rf_damage = sd
+        srv.cfg.allow_invisible_shield = ai_s
+        srv.cfg.scanner_use_per_tick = su
+        srv.cfg.projector_use_per_tick = pu
+        srv.cfg.mover_rf_per_move = mm
+        srv.cfg.quarry_chunkloads = qc
+        srv.cfg.show_progress_hud = hud
+        save_config(srv.cfg)
+        send_config_s2c(srv.cfg, pid)
+        return
+    }
+
+    // All remaining packets require an active server-side session and alive player.
+    if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+        if !(v.health > 0.0f32) { close_player_session(mut srv, pid); return }
+    }
+    let .Some(sess_view) = srv.sessions.get_view(pid) else { return }
+    let sid: u16 = sess_view.screen_id
+    let pos: DimPos = sess_view.pos
+    let islot: u16 = sess_view.item_slot
+    let from_b: bool = sess_view.from_builder
+
+    let is_machine_screen: bool = sid == SCREEN_BUILDER || sid == SCREEN_CHAMBER_CTRL
+        || sid == SCREEN_SHIELD || sid == SCREEN_SCANNER || sid == SCREEN_COMPOSER
+        || sid == SCREEN_PROJECTOR || sid == SCREEN_MOVER || sid == SCREEN_MOVER_CTRL
+        || sid == SCREEN_VEHICLE_BUILDER || (sid == SCREEN_SHAPE_CARD && from_b)
+    if is_machine_screen && !player_can_reach(pid, pos) {
+        close_player_session(mut srv, pid)
+        let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+        cb.push_byte(S2C_CLOSE_SCREEN)
+        let _ = send_s2c_bytes(pid, cb)
+        return
+    }
+
+    if op == C2S_SLOT_CLICK {
+        let is_pl: bool = r_bool(src, mut c)
+        let sl: u8 = r_u8(src, mut c)
+        let ck: u8 = r_u8(src, mut c)
+        let arg: u8 = r_u8(src, mut c)
+        if c.bad || ck > CLICK_DROP { return }
+
+        // Filter module: clicking a player slot adds/sets ghost; clicking a filter slot clears it (no item ever moved/duped!).
+        if sid == SCREEN_FILTER {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, islot)
+            if !is_filter_module_hash(sh.key.bits) { return }
+            let fd: FilterData = read_filter_live(stack_meta_id(sh))
+            if is_pl {
+                if sl.to_u16() >= PLAYER_INV_SLOTS || sl.to_u16() == islot { return }
+                let psh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, sl.to_u16())
+                if !marrow.stack_handle_is_empty(psh) {
+                    let e: FilterEntry = make_filter_entry(mut cat, psh.key.bits, stack_meta_id(psh))
+                    let _ = filter_add_unique(mut fd, e)
+                }
+            } else if sl.to_u64() < FILTER_SLOTS {
+                fd.entries[sl.to_u64()] = FilterEntry.empty()
+            }
+            let enc: Vec<u8> = encode_filter(fd)
+            if intern_mcp1_key(stack_meta_id(sh), COMP_FILTER, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                let _ = marrow.WorldWrite.set_player_slot(pid, islot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+            }
+            send_session_gui(mut srv, mut cat, pid, false)
+            return
+        }
+
+        // Composer ghost slots (10..=18): copy cursor item hash or clear, never consuming cursor!
+        if sid == SCREEN_COMPOSER && !is_pl && sl >= 10u8 && sl < 19u8 {
+            let gi: u64 = (sl - 10u8).to_u64()
+            let ch: u64 = match srv.sessions.get_view(pid) { .Some(s) => s.cursor.item_hash, .None => 0u64 }
+            if srv.world.composers.remove(pos) is .Some(cp) {
+                cp.ghosts[gi] = if ck == CLICK_RIGHT { 0u64 } else { ch }
+                cp.dirty = true
+                let _ = composer_flush(mut cp)
+                srv.world.composers.insert(pos, move cp)
+                srv.world.dirty = true
+                marrow.Save.mark_dirty()
+            }
+            send_session_gui(mut srv, mut cat, pid, false)
+            return
+        }
+
+        let .Some(sess) = srv.sessions.remove(pid) else { return }
+        let changed: bool = false
+        if sid == SCREEN_BUILDER {
+            if srv.world.builders.remove(pos) is .Some(st) {
+                let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(2u64)
+                ms.push(st.slot_card.clone_stack()); ms.push(st.slot_filter.clone_stack())
+                changed = handle_container_click(pid, sid, mut ms, mut sess.cursor, is_pl, sl, ck, arg)
+                if changed {
+                    let prev_card: u64 = st.slot_card.item_hash
+                    st.slot_card = ms[0u64].clone_stack()
+                    st.slot_filter = ms[1u64].clone_stack()
+                    if st.slot_card.item_hash != prev_card || (!is_pl && sl == 0u8) {
+                        builder_clear_support(mut cat, pos, mut st)
+                        builder_restart(srv.cfg, srv.world.chambers, pos, mut st)
+                        if st.support_mode {
+                            let sids: [u32; 3] = ensure_support_sids(mut srv, mut cat)
+                            builder_make_support(srv.cfg, srv.world.chambers, srv.world.scans, sids, mut cat, pos, mut st)
+                        }
+                        srv.visuals_dirty = true
+                    }
+                }
+                srv.world.builders.insert(pos, move st)
+            }
+        } else if sid == SCREEN_SHIELD {
+            if srv.world.shields.remove(pos) is .Some(st) {
+                let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(3u64)
+                ms.push(st.slot_camo.clone_stack()); ms.push(st.slot_shape.clone_stack()); ms.push(st.slot_shard.clone_stack())
+                changed = handle_container_click(pid, sid, mut ms, mut sess.cursor, is_pl, sl, ck, arg)
+                if changed {
+                    st.slot_camo = ms[0u64].clone_stack()
+                    st.slot_shape = ms[1u64].clone_stack()
+                    st.slot_shard = ms[2u64].clone_stack()
+                    if st.composed && st.active {
+                        shield_apply_world(srv.cfg, mut cat, mut srv.world.shield_owner, pos, mut st)
+                        srv.visuals_dirty = true
+                    }
+                }
+                srv.world.shields.insert(pos, move st)
+            }
+        } else if sid == SCREEN_SCANNER {
+            if srv.world.scanners.remove(pos) is .Some(st) {
+                let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(4u64)
+                ms.push(st.slot_in.clone_stack()); ms.push(st.slot_out.clone_stack())
+                ms.push(st.slot_filter.clone_stack()); ms.push(st.slot_modifier.clone_stack())
+                changed = handle_container_click(pid, sid, mut ms, mut sess.cursor, is_pl, sl, ck, arg)
+                if changed {
+                    st.slot_in = ms[0u64].clone_stack(); st.slot_out = ms[1u64].clone_stack()
+                    st.slot_filter = ms[2u64].clone_stack(); st.slot_modifier = ms[3u64].clone_stack()
+                    scanner_sync_input(srv.cfg, mut st)
+                    let _ = scanner_update_output_card(mut st)
+                }
+                srv.world.scanners.insert(pos, move st)
+            }
+        } else if sid == SCREEN_COMPOSER {
+            if srv.world.composers.remove(pos) is .Some(st) {
+                let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(10u64)
+                ms.push(st.slot_out.clone_stack())
+                let i: u64 = 0u64
+                while i < COMPOSER_SLOTS { ms.push(st.cards[i].clone_stack()); i += 1u64 }
+                changed = handle_container_click(pid, sid, mut ms, mut sess.cursor, is_pl, sl, ck, arg)
+                if changed {
+                    st.slot_out = ms[0u64].clone_stack()
+                    i = 0u64
+                    while i < COMPOSER_SLOTS { st.cards[i] = ms[i + 1u64].clone_stack(); i += 1u64 }
+                    st.dirty = true
+                    let _ = composer_flush(mut st)
+                }
+                srv.world.composers.insert(pos, move st)
+            }
+        } else if sid == SCREEN_PROJECTOR {
+            if srv.world.projectors.remove(pos) is .Some(st) {
+                let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(1u64)
+                ms.push(st.slot_card.clone_stack())
+                changed = handle_container_click(pid, sid, mut ms, mut sess.cursor, is_pl, sl, ck, arg)
+                if changed {
+                    st.slot_card = ms[0u64].clone_stack()
+                    st.visual_rev += 1u32
+                    srv.visuals_dirty = true
+                }
+                srv.world.projectors.insert(pos, move st)
+            }
+        } else if sid == SCREEN_MOVER {
+            if srv.world.movers.remove(pos) is .Some(st) {
+                if !st.moving {
+                    let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(1u64)
+                    ms.push(st.slot_card.clone_stack())
+                    changed = handle_container_click(pid, sid, mut ms, mut sess.cursor, is_pl, sl, ck, arg)
+                    if changed {
+                        st.slot_card = ms[0u64].clone_stack()
+                        let inv_sid: u32 = ensure_inv_mover_sid(mut srv, mut cat)
+                        mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, pos, mut st)
+                        srv.visuals_dirty = true
+                    }
+                }
+                srv.world.movers.insert(pos, move st)
+            }
+        } else if sid == SCREEN_VEHICLE_BUILDER {
+            if srv.world.vehicle_builders.remove(pos) is .Some(st) {
+                let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(2u64)
+                ms.push(st.slot_space.clone_stack()); ms.push(st.slot_vehicle.clone_stack())
+                changed = handle_container_click(pid, sid, mut ms, mut sess.cursor, is_pl, sl, ck, arg)
+                if changed {
+                    st.slot_space = ms[0u64].clone_stack()
+                    st.slot_vehicle = ms[1u64].clone_stack()
+                }
+                srv.world.vehicle_builders.insert(pos, move st)
+            }
+        }
+        srv.sessions.insert(pid, move sess)
+        if changed { srv.world.dirty = true; marrow.Save.mark_dirty() }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_BUILDER_SET && sid == SCREEN_BUILDER {
+        let field: u8 = r_u8(src, mut c)
+        let val: u8 = r_u8(src, mut c)
+        if c.bad { return }
+        let .Some(st) = srv.world.builders.remove(pos) else { return }
+        let rebuild_sup: bool = false
+        match field {
+            0u8 => { if bmode_from_u8(val) is .Some(m) { st.mode = m; st.last_error = "" } },
+            1u8 => { if anchor_from_u8(val) is .Some(a) { st.anchor = a; rebuild_sup = true } },
+            2u8 => { if rot_from_u8(val) is .Some(r) { st.rotate = r; rebuild_sup = true } },
+            3u8 => { if rs_from_u8(val) is .Some(r) { st.rs_mode = r } },
+            4u8 => { st.silent = val != 0u8 },
+            5u8 => { st.support_mode = val != 0u8; rebuild_sup = true },
+            6u8 => { st.entity_mode = val != 0u8 },
+            7u8 => { st.loop_mode = val != 0u8 },
+            8u8 => { st.wait_mode = val != 0u8 },
+            9u8 => { st.hilight_mode = val != 0u8; let _ = builder_recalc_box(srv.cfg, srv.world.chambers, pos, mut st) },
+            10u8 => { builder_restart(srv.cfg, srv.world.chambers, pos, mut st) },
+            _ => {},
+        }
+        if rebuild_sup {
+            let sids: [u32; 3] = ensure_support_sids(mut srv, mut cat)
+            if st.support_mode {
+                builder_make_support(srv.cfg, srv.world.chambers, srv.world.scans, sids, mut cat, pos, mut st)
+            } else {
+                builder_clear_support(mut cat, pos, mut st)
+                let _ = builder_recalc_box(srv.cfg, srv.world.chambers, pos, mut st)
+            }
+        }
+        srv.world.builders.insert(pos, move st)
+        srv.world.dirty = true; srv.visuals_dirty = true; marrow.Save.mark_dirty()
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_BUILDER_OPEN_CARD && sid == SCREEN_BUILDER {
+        let has_sc: bool = match srv.world.builders.get_view(pos) {
+            .Some(st) => card_is_shape(card_type_of(st.slot_card.item_hash)),
+            .None => false,
+        }
+        if !has_sc { return }
+        close_player_session(mut srv, pid)
+        srv.sessions.insert(pid, OpenSession {
+            screen_id: SCREEN_SHAPE_CARD, pos, item_slot: 0u16, from_builder: true, cursor: SavedStack.empty(),
+        })
+        send_session_gui(mut srv, mut cat, pid, true)
+        return
+    }
+
+    if op == C2S_CARD_BACK_BUILDER && sid == SCREEN_SHAPE_CARD && from_b {
+        if !srv.world.builders.contains(pos) { return }
+        close_player_session(mut srv, pid)
+        srv.sessions.insert(pid, OpenSession {
+            screen_id: SCREEN_BUILDER, pos, item_slot: 0u16, from_builder: false, cursor: SavedStack.empty(),
+        })
+        send_session_gui(mut srv, mut cat, pid, true)
+        return
+    }
+
+    if op == C2S_SHAPE_CARD_SET && sid == SCREEN_SHAPE_CARD {
+        let incoming: ShapeCardData = r_shape_card(src, mut c)
+        if c.bad { return }
+        incoming.dim = clamp_shape_dim(incoming.dim, srv.cfg.max_builder_dim)
+        incoming.offset = clamp_shape_offset(incoming.offset, srv.cfg.max_builder_offset)
+        incoming.void_mask = incoming.void_mask & VOID_MASK
+        if from_b {
+            if srv.world.builders.remove(pos) is .Some(st) {
+                if card_is_shape(card_type_of(st.slot_card.item_hash)) {
+                    let prev: ShapeCardData = read_shape_card_saved(st.slot_card)
+                    // Preserve server-owned scan_id/children (clients cannot spoof arbitrary scan IDs).
+                    incoming.scan_id = prev.scan_id
+                    incoming.children = prev.children
+                    incoming.channel = prev.channel
+                    if write_shape_card_saved(mut st.slot_card, incoming) {
+                        builder_restart(srv.cfg, srv.world.chambers, pos, mut st)
+                        if st.support_mode {
+                            let sids: [u32; 3] = ensure_support_sids(mut srv, mut cat)
+                            builder_make_support(srv.cfg, srv.world.chambers, srv.world.scans, sids, mut cat, pos, mut st)
+                        }
+                        srv.world.dirty = true; srv.visuals_dirty = true; marrow.Save.mark_dirty()
+                    }
+                }
+                srv.world.builders.insert(pos, move st)
+            }
+        } else {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, islot)
+            if card_is_shape(card_type_of(sh.key.bits)) {
+                let prev: ShapeCardData = read_shape_card_live(stack_meta_id(sh))
+                incoming.scan_id = prev.scan_id
+                incoming.children = prev.children
+                incoming.channel = prev.channel
+                let enc: Vec<u8> = encode_shape_card(incoming)
+                if intern_mcp1_key(stack_meta_id(sh), COMP_SHAPECARD, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+                    let _ = marrow.WorldWrite.set_player_slot(pid, islot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+                }
+            }
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_CHAMBER_CREATE && sid == SCREEN_CHAMBER_CTRL {
+        let (ok, msg) = create_space_chamber(mut srv.world, mut cat, srv.cfg, pos)
+        send_msg(pid, msg)
+        if ok {
+            let vp: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+            marrow.WorldWrite.play_sound(id_hash(SND_BELL_FULL), 0u64, pos.dim, vp, 1.0f32, 1.0f32, 0u16)
+            marrow.Save.mark_dirty()
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_SHIELD_SET && sid == SCREEN_SHIELD {
+        let sub: u8 = r_u8(src, mut c)
+        let val: u32 = r_u32(src, mut c)
+        if c.bad { return }
+        let .Some(st) = srv.world.shields.remove(pos) else { return }
+        let reapply: bool = false
+        match sub {
+            0u8 => {
+                if st.composed {
+                    shield_decompose(mut cat, mut srv.world.shield_owner, pos, mut st)
+                } else {
+                    let _ = shield_compose(srv.cfg, srv.world.scans, mut cat, mut srv.world.shield_owner, pos, mut st, val != 0u32)
+                }
+                srv.visuals_dirty = true
+            },
+            1u8 => {
+                if shrm_from_u8(val.to_u8()) is .Some(rm) {
+                    if rm != .Invisible || srv.cfg.allow_invisible_shield { st.render_mode = rm; reapply = true }
+                }
+            },
+            2u8 => { if shtex_from_u8(val.to_u8()) is .Some(tx) { st.texture = tx; reapply = true } },
+            3u8 => { if dmg_from_u8(val.to_u8()) is .Some(dm) { st.damage_mode = dm } },
+            4u8 => { st.block_light = val != 0u32; reapply = true },
+            5u8 => { st.color = val & 0x00FF_FFFFu32; st.visual_rev += 1u32; srv.visuals_dirty = true },
+            6u8 => { if rs_from_u8(val.to_u8()) is .Some(r) { st.rs_mode = r } },
+            _ => {},
+        }
+        if reapply && st.composed && st.active {
+            shield_apply_world(srv.cfg, mut cat, mut srv.world.shield_owner, pos, mut st)
+            srv.visuals_dirty = true
+        }
+        srv.world.shields.insert(pos, move st)
+        srv.world.dirty = true; marrow.Save.mark_dirty()
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_SHIELD_FILTER && sid == SCREEN_SHIELD {
+        let sub: u8 = r_u8(src, mut c)
+        let idx: u64 = r_u8(src, mut c).to_u64()
+        let ku: u8 = r_u8(src, mut c)
+        let act: u8 = r_u8(src, mut c) & SHIELD_ACT_MASK
+        let pn: str = r_str(src, mut c, MAX_NAME_BYTES)
+        if c.bad { return }
+        let .Some(st) = srv.world.shields.remove(pos) else { return }
+        if sub == 0u8 {
+            if st.filters.len() < MAX_SHIELD_FILTERS {
+                if sfk_from_u8(ku) is .Some(fk) {
+                    st.filters.push(ShieldFilter { kind: fk, action: act, player_name: pn.trim() })
+                }
+            }
+        } else if sub == 1u8 && idx < st.filters.len() {
+            let nf: Vec<ShieldFilter> = Vec.with_capacity<ShieldFilter>(st.filters.len() - 1u64)
+            let i: u64 = 0u64
+            while i < st.filters.len() {
+                if i != idx { nf.push(st.filters[i].clone_filter()) }
+                i += 1u64
+            }
+            st.filters = move nf
+        } else if sub == 2u8 && idx > 0u64 && idx < st.filters.len() {
+            let a: ShieldFilter = st.filters[idx - 1u64].clone_filter()
+            let b0: ShieldFilter = st.filters[idx].clone_filter()
+            st.filters[idx - 1u64] = move b0
+            st.filters[idx] = move a
+        } else if sub == 3u8 && idx + 1u64 < st.filters.len() {
+            let a: ShieldFilter = st.filters[idx].clone_filter()
+            let b0: ShieldFilter = st.filters[idx + 1u64].clone_filter()
+            st.filters[idx] = move b0
+            st.filters[idx + 1u64] = move a
+        }
+        srv.world.shields.insert(pos, move st)
+        srv.world.dirty = true; marrow.Save.mark_dirty()
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_SCANNER_ACT && sid == SCREEN_SCANNER {
+        let sub: u8 = r_u8(src, mut c)
+        let p: Pos3 = r_pos3(src, mut c)
+        if c.bad { return }
+        let .Some(st) = srv.world.scanners.remove(pos) else { return }
+        if sub == 0u8 {
+            let _ = scanner_start(srv.cfg, mut srv.world.next_scan_id, mut st)
+        } else if sub == 1u8 {
+            st.data_offset = clamp_shape_offset(p, srv.cfg.max_scanner_offset)
+        } else if sub == 2u8 {
+            st.data_dim = clamp_shape_dim(p, srv.cfg.max_scanner_dim)
+        }
+        srv.world.scanners.insert(pos, move st)
+        srv.world.dirty = true; marrow.Save.mark_dirty()
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_COMPOSER_MOD && sid == SCREEN_COMPOSER {
+        let row: u64 = r_u8(src, mut c).to_u64()
+        let .Some(mop) = op_from_u8(r_u8(src, mut c)) else { return }
+        let fl: bool = r_bool(src, mut c)
+        let .Some(rt) = srot_from_u8(r_u8(src, mut c)) else { return }
+        if c.bad || row >= COMPOSER_SLOTS { return }
+        if srv.world.composers.remove(pos) is .Some(st) {
+            st.modifiers[row] = ShapeModifier { op: mop, flip_y: fl, rot: rt }
+            st.dirty = true
+            let _ = composer_flush(mut st)
+            srv.world.composers.insert(pos, move st)
+            srv.world.dirty = true; marrow.Save.mark_dirty()
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_PROJECTOR_SET && sid == SCREEN_PROJECTOR {
+        let .Some(rsm) = rs_from_u8(r_u8(src, mut c)) else { return }
+        let sc: i32 = clamp_i32(r_i32(src, mut c), 1i32, 100i32)
+        let of: i32 = clamp_i32(r_i32(src, mut c), 0i32, 500i32)
+        let an: i32 = clamp_i32(r_i32(src, mut c), 0i32, 359i32)
+        let fl: u8 = r_u8(src, mut c)
+        if c.bad { return }
+        if srv.world.projectors.remove(pos) is .Some(st) {
+            st.rs_mode = rsm; st.scale_int = sc; st.offset_int = of; st.angle_int = an
+            st.auto_rotate = (fl & 1u8) != 0u8
+            st.scanline = (fl & 2u8) != 0u8
+            st.sound = (fl & 4u8) != 0u8
+            st.grayscale = (fl & 8u8) != 0u8
+            st.render_models = (fl & 16u8) != 0u8
+            st.visual_rev += 1u32
+            srv.world.projectors.insert(pos, move st)
+            srv.world.dirty = true; srv.visuals_dirty = true; marrow.Save.mark_dirty()
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_PROJECTOR_OP && sid == SCREEN_PROJECTOR {
+        let side: u64 = r_u8(src, mut c).to_u64()
+        let .Some(on) = pop_from_u8(r_u8(src, mut c)) else { return }
+        let von: i32 = clamp_i32(r_i32(src, mut c), 0i32, 500i32)
+        let .Some(off) = pop_from_u8(r_u8(src, mut c)) else { return }
+        let voff: i32 = clamp_i32(r_i32(src, mut c), 0i32, 500i32)
+        if c.bad || side >= 4u64 { return }
+        if srv.world.projectors.remove(pos) is .Some(st) {
+            st.ops[side] = ProjectorSideOp { op_on: on, val_on: von, op_off: off, val_off: voff }
+            srv.world.projectors.insert(pos, move st)
+            srv.world.dirty = true; marrow.Save.mark_dirty()
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_MOVER_NAME && sid == SCREEN_MOVER {
+        let nm: str = r_str(src, mut c, MAX_NAME_BYTES)
+        if c.bad { return }
+        if srv.world.movers.remove(pos) is .Some(st) {
+            st.name = nm.trim()
+            st.visual_rev += 1u32
+            srv.world.movers.insert(pos, move st)
+            srv.world.dirty = true; srv.visuals_dirty = true; marrow.Save.mark_dirty()
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_MOVER_CTRL_ACT && sid == SCREEN_MOVER_CTRL {
+        let sub: u8 = r_u8(src, mut c)
+        let np: Pos3 = r_pos3(src, mut c)
+        let of: Pos3 = clamp_shape_offset(r_pos3(src, mut c), 32i32)
+        let vn: str = r_str(src, mut c, MAX_NAME_BYTES)
+        if c.bad { return }
+        if sub == 0u8 {
+            let _ = mover_ctrl_scan(mut srv.world, pos)
+            srv.visuals_dirty = true
+        } else if sub == 1u8 {
+            let (ok, _msg) = mover_dispatch(srv.cfg, mut srv.world, mut cat, pos, vn, np, tick)
+            if ok { srv.visuals_dirty = true }
+        } else if sub == 2u8 {
+            let ndp: DimPos = dpos(pos.dim, np.x, np.y, np.z)
+            if srv.world.movers.remove(ndp) is .Some(mv) {
+                if !mv.moving && mv.has_controller && mv.controller == pos.xyz() {
+                    mv.offset = of
+                    let inv_sid: u32 = ensure_inv_mover_sid(mut srv, mut cat)
+                    mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, ndp, mut mv)
+                    srv.visuals_dirty = true
+                    srv.world.dirty = true
+                }
+                srv.world.movers.insert(ndp, move mv)
+            }
+        }
+        marrow.Save.mark_dirty()
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_VEHICLE_BUILDER_ACT && sid == SCREEN_VEHICLE_BUILDER {
+        let sub: u8 = r_u8(src, mut c)
+        let .Some(rm) = rot_from_u8(r_u8(src, mut c)) else { return }
+        let nm: str = r_str(src, mut c, MAX_NAME_BYTES)
+        if c.bad { return }
+        if srv.world.vehicle_builders.remove(pos) is .Some(st) {
+            st.rotate = rm
+            st.vehicle_name = nm.trim()
+            if sub == 1u8 {
+                let _ = vehicle_builder_create(srv.world.chambers, mut cat, mut st)
+            }
+            srv.world.vehicle_builders.insert(pos, move st)
+            srv.world.dirty = true; marrow.Save.mark_dirty()
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_FILTER_ACT && sid == SCREEN_FILTER {
+        let sub: u8 = r_u8(src, mut c)
+        let val: u8 = r_u8(src, mut c)
+        if c.bad { return }
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, islot)
+        if !is_filter_module_hash(sh.key.bits) { return }
+        let fd: FilterData = read_filter_live(stack_meta_id(sh))
+        if sub == 0u8 {
+            fd.blacklist = (val & 1u8) != 0u8
+            fd.match_damage = (val & 2u8) != 0u8
+            fd.match_components = (val & 4u8) != 0u8
+            fd.match_mod = (val & 8u8) != 0u8
+        } else if sub == 1u8 {
+            let i: u64 = 0u64
+            while i < fd.entries.len() { fd.entries[i] = FilterEntry.empty(); i += 1u64 }
+        }
+        let enc: Vec<u8> = encode_filter(fd)
+        if intern_mcp1_key(stack_meta_id(sh), COMP_FILTER, enc.view_of(), false, 0i64, 0i64) is .Some(nmid) {
+            let _ = marrow.WorldWrite.set_player_slot(pid, islot, marrow.StackHandle { key: sh.key, amount: 1i64, aux_val: nmid.to_u64() })
+        }
+        send_session_gui(mut srv, mut cat, pid, false)
+        return
+    }
+
+    if op == C2S_VEH_MOD_MOVE && sid == SCREEN_VEHICLE_MODULE {
+        let dst: Pos3 = r_pos3(src, mut c)
+        if c.bad { return }
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, islot)
+        if sh.key.bits != rftb_hash(ITM_VEHICLE_CONTROL_MODULE) { return }
+        let md: VehicleModuleData = read_vehicle_module_live(stack_meta_id(sh))
+        if !md.bound { return }
+        let ctrl_dp: DimPos = if srv.world.mover_ctrls.contains(md.target) {
+            md.target
+        } else {
+            match srv.world.movers.get_view(md.target) {
+                .Some(mv) => if mv.has_controller { dpos(md.target.dim, mv.controller.x, mv.controller.y, mv.controller.z) } else { return },
+                .None => { return },
+            }
+        }
+        let (ok, msg) = mover_dispatch(srv.cfg, mut srv.world, mut cat, ctrl_dp, "", dst, tick)
+        send_actionbar(pid, msg)
+        if ok { srv.visuals_dirty = true; marrow.Save.mark_dirty() }
+        send_session_gui(mut srv, mut cat, pid, false)
+    }
+}

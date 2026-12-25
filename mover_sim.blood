@@ -1,0 +1,592 @@
+namespace rftoolsbuilder
+
+// Server-side simulation for the Mover vehicle system:
+// - `vehicle_builder`: bakes a <= 16x16x16 Space Chamber into a `vehicle_card`
+// - `mover_controller`: 6-axis line-of-sight scan (up to 128 blocks), BFS routing, FE cost
+// - `mover`: parked `invisible_mover` blocks, smooth interpolated movement,
+//   passenger/entity grabbing + `\` unmount, looping `mover_loop` sound, and
+//   in-world `mover_control` panel clicking.
+
+/// Speed of a moving Mover vehicle in ticks per block (`4` ticks/block = 5 blocks/sec).
+priv const TICKS_PER_BLOCK: u64 = 4u64
+/// Minimum hop duration in ticks.
+priv const MIN_HOP_TICKS: u64 = 10u64
+
+/// Deterministic sound voice ID for a Mover at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn mover_voice_id(pos: DimPos) -> u64 {
+    let hx: u64 = i32_bits(pos.x).to_u64()
+    let hy: u64 = i32_bits(pos.y).to_u64()
+    let hz: u64 = i32_bits(pos.z).to_u64()
+    let hd: u64 = i32_bits(pos.dim).to_u64()
+    let v: u64 = 0x5246_4D56_0000_0000u64 ^ (hx * 73856093u64) ^ (hy * 19349663u64) ^ (hz * 83492791u64) ^ (hd << 24u64)
+    if v == 0u64 { 1u64 } else { v }
+}
+
+/// Resolves and caches `rftoolsbuilder:invisible_mover` state ID.
+pub fn ensure_inv_mover_sid(mut srv: ServerState, mut cat: BlockCatalog) -> u32 needs { marrow.WorldRead } {
+    if srv.inv_mover_sid == 0u32 {
+        srv.inv_mover_sid = cat_state_id(mut cat, "rftoolsbuilder:invisible_mover") ?? 0u32
+    }
+    srv.inv_mover_sid
+}
+
+/// Bakes the linked Space Chamber into `vb.slot_vehicle`.
+pub fn vehicle_builder_create(
+    chambers: Map<i32, ChamberChannel>,
+    mut cat: BlockCatalog,
+    mut vb: VehicleBuilderState,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if vb.slot_space.is_empty() || vb.slot_space.item_hash != rftb_hash(ITM_SPACE_CHAMBER_CARD) {
+        vb.status = "Insert a linked Space Card!"
+        return false
+    }
+    if vb.slot_vehicle.is_empty() || vb.slot_vehicle.item_hash != rftb_hash(ITM_VEHICLE_CARD) {
+        vb.status = "Insert a Vehicle Card!"
+        return false
+    }
+    let cd: ShapeCardData = read_shape_card_saved(vb.slot_space)
+    let .Some(ch) = chambers.lookup(cd.channel) else {
+        vb.status = "Space Card is not linked!"
+        return false
+    }
+    if !ch.valid { vb.status = "Invalid Space Chamber!"; return false }
+    let sx: i32 = ch.max_c.x - ch.min_c.x + 1i32
+    let sy: i32 = ch.max_c.y - ch.min_c.y + 1i32
+    let sz: i32 = ch.max_c.z - ch.min_c.z + 1i32
+    if sx > VEHICLE_MAX_DIM || sy > VEHICLE_MAX_DIM || sz > VEHICLE_MAX_DIM {
+        vb.status = "Chamber exceeds 16x16x16!"
+        return false
+    }
+
+    let vd: VehicleData = VehicleData.default()
+    let nm: str = vb.vehicle_name.trim()
+    vd.name = if nm.is_empty() { "Vehicle" } else { nm }
+
+    let y: i32 = 0i32
+    while y < sy {
+        let z: i32 = 0i32
+        while z < sz {
+            let x: i32 = 0i32
+            while x < sx {
+                let sid: u32 = marrow.WorldRead.get_block(ch.dim, ch.min_c.x + x, ch.min_c.y + y, ch.min_c.z + z)
+                if !is_air_state(sid) {
+                    let sname: str = rotate_state_name_basic(cat_state_name(mut cat, sid), vb.rotate)
+                    if !sname.is_empty() {
+                        let pi: i32 = -1i32
+                        let k: u64 = 0u64
+                        while k < vd.palette.len() {
+                            if vd.palette[k] == sname { pi = k.to_i32(); break }
+                            k += 1u64
+                        }
+                        let pidx: u16 = if pi >= 0i32 {
+                            pi.to_u16()
+                        } else {
+                            let ni: u16 = vd.palette.len().to_u16()
+                            vd.palette.push(sname)
+                            ni
+                        }
+                        let rp: Pos3 = rotate_rel_pos(pos3(x, y, z), sx, sz, vb.rotate)
+                        vd.blocks.push(VehicleBlock {
+                            rx: rp.x.to_u8(), ry: rp.y.to_u8(), rz: rp.z.to_u8(), pal_idx: pidx,
+                        })
+                    }
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    if vd.blocks.is_empty() {
+        vb.status = "Space Chamber is empty!"
+        return false
+    }
+    let cnt: u64 = vd.blocks.len()
+    if !write_vehicle_saved(mut vb.slot_vehicle, vd) {
+        vb.status = "Failed to save Vehicle Card!"
+        return false
+    }
+    vb.status = "Created (${cnt} blocks)"
+    true
+}
+
+/// Removes all `invisible_mover` blocks owned by `mv` at `pos`.
+pub fn mover_clear_parked(
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    pos: DimPos,
+    mut mv: MoverState,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let im_h: u64 = rftb_hash(BLK_INVISIBLE_MOVER)
+    let i: u64 = 0u64
+    while i < mv.parked_blocks.len() {
+        let p: Pos3 = mv.parked_blocks[i]
+        let dp: DimPos = dpos(pos.dim, p.x, p.y, p.z)
+        let _ = owner_map.remove(dp)
+        let sid: u32 = marrow.WorldRead.get_block(pos.dim, p.x, p.y, p.z)
+        if cat_base_hash(mut cat, sid) == im_h {
+            marrow.WorldWrite.set_block(pos.dim, p.x, p.y, p.z, 0u32)
+        }
+        i += 1u64
+    }
+    mv.parked_blocks.clear()
+}
+
+/// Places `invisible_mover` blocks for `mv`'s parked `vehicle_card`.
+pub fn mover_place_parked(
+    inv_sid: u32,
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    pos: DimPos,
+    mut mv: MoverState,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    mover_clear_parked(mut cat, mut owner_map, pos, mut mv)
+    if mv.moving || mv.slot_card.is_empty() || inv_sid == 0u32 { return }
+    let vd: VehicleData = read_vehicle_saved(mv.slot_card)
+    let i: u64 = 0u64
+    while i < vd.blocks.len() {
+        let vb: VehicleBlock = vd.blocks[i]
+        i += 1u64
+        let wx: i32 = pos.x + mv.offset.x + vb.rx.to_i32()
+        let wy: i32 = pos.y + mv.offset.y + vb.ry.to_i32()
+        let wz: i32 = pos.z + mv.offset.z + vb.rz.to_i32()
+        if !in_world_bounds(pos.dim, wx, wy, wz) { continue }
+        let cur: u32 = marrow.WorldRead.get_block(pos.dim, wx, wy, wz)
+        if is_air_state(cur) {
+            marrow.WorldWrite.set_block(pos.dim, wx, wy, wz, inv_sid)
+            mv.parked_blocks.push(pos3(wx, wy, wz))
+            owner_map.insert(dpos(pos.dim, wx, wy, wz), pos)
+        }
+    }
+    mv.visual_rev += 1u32
+}
+
+/// Stops any active `mover_loop` sound voice for `mv`.
+pub fn mover_stop_sound(pos: DimPos, mut mv: MoverState) needs { marrow.WorldWrite } {
+    if mv.sound_active {
+        let vp: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+        marrow.WorldWrite.play_sound(id_hash(SND_MOVER_LOOP_FULL), mover_voice_id(pos), pos.dim, vp, 0.0f32, 1.0f32, wire.SOUND_STOP)
+        mv.sound_active = false
+    }
+}
+
+/// Scans the 6-axis Mover network starting from Movers adjacent to `ctrl_pos` (up to `MOVER_MAX_SCAN = 128`).
+pub fn mover_ctrl_scan(mut world: WorldData, ctrl_pos: DimPos) -> u32 {
+    let .Some(mc) = world.mover_ctrls.remove(ctrl_pos) else { return 0u32 }
+    mc.nodes.clear()
+    let seen: Set<Pos3> = Set.new<Pos3>()
+    let queue: Vec<Pos3> = Vec.new<Pos3>()
+
+    let f: u8 = 0u8
+    while f < 6u8 {
+        let (dx, dy, dz) = face_delta(f)
+        let np: DimPos = ctrl_pos.offset(dx, dy, dz)
+        if world.movers.contains(np) && !seen.contains(np.xyz()) {
+            let _ = seen.insert(np.xyz())
+            queue.push(np.xyz())
+        }
+        f += 1u8
+    }
+
+    let head: u64 = 0u64
+    while head < queue.len() && queue.len() <= 256u64 {
+        let cur: Pos3 = queue[head]
+        head += 1u64
+        mc.nodes.push(cur)
+        let cdp: DimPos = dpos(ctrl_pos.dim, cur.x, cur.y, cur.z)
+        let mask: u8 = 0u8
+        let conns: [Pos3; 6] = [pos3(0i32, 0i32, 0i32); 6]
+        let dir: u8 = 0u8
+        while dir < 6u8 {
+            let (dx, dy, dz) = face_delta(dir)
+            let step: i32 = 1i32
+            while step <= MOVER_MAX_SCAN {
+                let tp: Pos3 = pos3(cur.x + dx * step, cur.y + dy * step, cur.z + dz * step)
+                let tdp: DimPos = dpos(ctrl_pos.dim, tp.x, tp.y, tp.z)
+                if world.movers.contains(tdp) {
+                    mask = mask | (1u8 << dir)
+                    conns[dir.to_u64()] = tp
+                    if !seen.contains(tp) && queue.len() < 256u64 {
+                        let _ = seen.insert(tp)
+                        queue.push(tp)
+                    }
+                    break
+                }
+                step += 1i32
+            }
+            dir += 1u8
+        }
+        if world.movers.remove(cdp) is .Some(mv) {
+            mv.has_controller = true
+            mv.controller = ctrl_pos.xyz()
+            mv.conn_mask = mask
+            mv.conns = conns
+            mv.visual_rev += 1u32
+            world.movers.insert(cdp, move mv)
+        }
+    }
+
+    let cnt: u32 = mc.nodes.len().to_u32()
+    mc.status = "Found ${cnt} mover(s)"
+    world.mover_ctrls.insert(ctrl_pos, move mc)
+    world.dirty = true
+    cnt
+}
+
+/// BFS shortest path of Mover positions from `start` (exclusive) to `goal` (inclusive).
+pub fn mover_find_path(movers: Map<DimPos, MoverState>, dim: i32, start: Pos3, goal: Pos3) -> Vec<Pos3> {
+    let empty: Vec<Pos3> = Vec.new<Pos3>()
+    if start == goal { return empty }
+    let nodes: Vec<Pos3> = Vec.new<Pos3>()
+    let parent: Vec<i32> = Vec.new<i32>()
+    let seen: Set<Pos3> = Set.new<Pos3>()
+    nodes.push(start)
+    parent.push(-1i32)
+    let _ = seen.insert(start)
+    let head: u64 = 0u64
+    let found: i32 = -1i32
+    while head < nodes.len() && nodes.len() < 256u64 {
+        let cur: Pos3 = nodes[head]
+        let ci: i32 = head.to_i32()
+        head += 1u64
+        if movers.get_view(dpos(dim, cur.x, cur.y, cur.z)) is .Some(mv) {
+            let d: u8 = 0u8
+            while d < 6u8 {
+                if (mv.conn_mask & (1u8 << d)) != 0u8 {
+                    let np: Pos3 = mv.conns[d.to_u64()]
+                    if !seen.contains(np) {
+                        let _ = seen.insert(np)
+                        let ni: i32 = nodes.len().to_i32()
+                        nodes.push(np)
+                        parent.push(ci)
+                        if np == goal { found = ni; break }
+                    }
+                }
+                d += 1u8
+            }
+        }
+        if found >= 0i32 { break }
+    }
+    if found < 0i32 { return empty }
+    let rev: Vec<Pos3> = Vec.new<Pos3>()
+    let k: i32 = found
+    while k > 0i32 {
+        rev.push(nodes[k.to_u64()])
+        k = parent[k.to_u64()]
+    }
+    let out: Vec<Pos3> = Vec.with_capacity<Pos3>(rev.len())
+    let j: u64 = rev.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(rev[j])
+    }
+    out
+}
+
+priv fn hop_duration(a: Pos3, b: Pos3) -> u64 {
+    let dx: f64 = (b.x - a.x).to_f64()
+    let dy: f64 = (b.y - a.y).to_f64()
+    let dz: f64 = (b.z - a.z).to_f64()
+    let dist: u64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz).to_u64()
+    let t: u64 = dist * TICKS_PER_BLOCK
+    if t < MIN_HOP_TICKS { MIN_HOP_TICKS } else { t }
+}
+
+priv fn begin_mover_hop(
+    mut cat: BlockCatalog,
+    mut owner_map: Map<DimPos, DimPos>,
+    src_pos: DimPos,
+    mut mv: MoverState,
+    next_hop: Pos3,
+    move rest: Vec<Pos3>,
+    dest_name: str,
+    tick: u64,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let vd: VehicleData = read_vehicle_saved(mv.slot_card)
+    // Grab entities standing inside or up to 2 blocks above the vehicle AABB.
+    mv.grabbed.clear()
+    if !vd.blocks.is_empty() {
+        let mnx: i32 = 16i32; let mny: i32 = 16i32; let mnz: i32 = 16i32
+        let mxx: i32 = 0i32; let mxy: i32 = 0i32; let mxz: i32 = 0i32
+        let i: u64 = 0u64
+        while i < vd.blocks.len() {
+            let vb: VehicleBlock = vd.blocks[i]
+            let bx: i32 = vb.rx.to_i32(); let by: i32 = vb.ry.to_i32(); let bz: i32 = vb.rz.to_i32()
+            if bx < mnx { mnx = bx }; if by < mny { mny = by }; if bz < mnz { mnz = bz }
+            if bx > mxx { mxx = bx }; if by > mxy { mxy = by }; if bz > mxz { mxz = bz }
+            i += 1u64
+        }
+        let ox: f64 = (src_pos.x + mv.offset.x).to_f64()
+        let oy: f64 = (src_pos.y + mv.offset.y).to_f64()
+        let oz: f64 = (src_pos.z + mv.offset.z).to_f64()
+        let ebuf: [ai.EntityId; 64] = [ai.EntityId.null(); 64]
+        let en: u32 = marrow.WorldRead.entity_query_box(
+            src_pos.dim,
+            marrow.Vec3d { x: ox + mnx.to_f64() - 0.2f64, y: oy + mny.to_f64() - 0.2f64, z: oz + mnz.to_f64() - 0.2f64 },
+            marrow.Vec3d { x: ox + mxx.to_f64() + 1.2f64, y: oy + mxy.to_f64() + 2.5f64, z: oz + mxz.to_f64() + 1.2f64 },
+            mut ebuf,
+        )
+        let lim: u64 = if en.to_u64() > 64u64 { 64u64 } else { en.to_u64() }
+        let j: u64 = 0u64
+        while j < lim {
+            let eid: ai.EntityId = ebuf[j]
+            j += 1u64
+            if marrow.WorldRead.entity_get(eid) is .Some(ei) {
+                let is_pl: bool = match marrow.WorldRead.entity_details(eid) {
+                    .Some(ed) => (ed.flags & marrow.ED_FLAG_IS_PLAYER) != 0u32,
+                    .None => false,
+                }
+                mv.grabbed.push(GrabbedEntity {
+                    entity_bits: eid.bits,
+                    is_player: is_pl,
+                    rel_x: ei.pos.x - src_pos.x.to_f64(),
+                    rel_y: ei.pos.y - src_pos.y.to_f64(),
+                    rel_z: ei.pos.z - src_pos.z.to_f64(),
+                })
+            }
+        }
+    }
+
+    mover_clear_parked(mut cat, mut owner_map, src_pos, mut mv)
+    mv.moving = true
+    mv.dest = next_hop
+    mv.path = move rest
+    mv.final_dest_name = dest_name.clone()
+    mv.start_tick = tick
+    mv.duration_ticks = hop_duration(src_pos.xyz(), next_hop)
+    mv.visual_rev += 1u32
+
+    let vp: marrow.Vec3d = marrow.Vec3d { x: src_pos.x.to_f64() + 0.5f64, y: src_pos.y.to_f64() + 0.5f64, z: src_pos.z.to_f64() + 0.5f64 }
+    marrow.WorldWrite.play_sound(id_hash(SND_MOVER_LOOP_FULL), mover_voice_id(src_pos), src_pos.dim, vp, 0.7f32, 1.0f32, wire.SOUND_LOOP)
+    mv.sound_active = true
+}
+
+/// Dispatches a vehicle from `src_mover` (or the Mover holding `vehicle_name`) to `dest_pos`.
+pub fn mover_dispatch(
+    cfg: RftbConfig,
+    mut world: WorldData,
+    mut cat: BlockCatalog,
+    ctrl_pos: DimPos,
+    vehicle_name: str,
+    dest_pos: Pos3,
+    tick: u64,
+) -> (bool, str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(mc) = world.mover_ctrls.remove(ctrl_pos) else { return (false, "No controller!") }
+    let inf_mult: f64 = (4.0f64 - infuse_factor(mc.infuse)) / 4.0f64
+    let rf: i64 = effective_rf(cfg, (cfg.mover_rf_per_move.to_f64() * inf_mult).to_i64())
+    if mc.energy < rf {
+        mc.status = "Not enough energy!"
+        world.mover_ctrls.insert(ctrl_pos, move mc)
+        return (false, "Not enough energy!")
+    }
+    // Locate source Mover holding `vehicle_name` (or first parked vehicle if empty).
+    let src_opt: Option<Pos3> = .None
+    let i: u64 = 0u64
+    while i < mc.nodes.len() {
+        let np: Pos3 = mc.nodes[i]
+        i += 1u64
+        if world.movers.get_view(dpos(ctrl_pos.dim, np.x, np.y, np.z)) is .Some(mv) {
+            if !mv.moving && !mv.slot_card.is_empty() {
+                let vd: VehicleData = read_vehicle_saved(mv.slot_card)
+                if vehicle_name.is_empty() || vd.name == vehicle_name {
+                    src_opt = .Some(np)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(src_p) = src_opt else {
+        mc.status = "Vehicle not found!"
+        world.mover_ctrls.insert(ctrl_pos, move mc)
+        return (false, "Vehicle not found!")
+    }
+    if src_p == dest_pos {
+        mc.status = "Already at destination!"
+        world.mover_ctrls.insert(ctrl_pos, move mc)
+        return (false, "Already at destination!")
+    }
+    let dest_dp: DimPos = dpos(ctrl_pos.dim, dest_pos.x, dest_pos.y, dest_pos.z)
+    let dest_name: str = match world.movers.get_view(dest_dp) {
+        .Some(dmv) => {
+            if !dmv.slot_card.is_empty() {
+                mc.status = "Destination occupied!"
+                world.mover_ctrls.insert(ctrl_pos, move mc)
+                return (false, "Destination occupied!")
+            }
+            if dmv.name.is_empty() { "${dest_pos.x},${dest_pos.y},${dest_pos.z}" } else { dmv.name.clone() }
+        },
+        .None => {
+            mc.status = "Invalid destination!"
+            world.mover_ctrls.insert(ctrl_pos, move mc)
+            return (false, "Invalid destination!")
+        },
+    }
+    let path: Vec<Pos3> = mover_find_path(world.movers, ctrl_pos.dim, src_p, dest_pos)
+    if path.is_empty() {
+        mc.status = "No path to destination!"
+        world.mover_ctrls.insert(ctrl_pos, move mc)
+        return (false, "No path to destination!")
+    }
+    let first: Pos3 = path[0u64]
+    let rest: Vec<Pos3> = Vec.with_capacity<Pos3>(path.len() - 1u64)
+    let k: u64 = 1u64
+    while k < path.len() { rest.push(path[k]); k += 1u64 }
+
+    let src_dp: DimPos = dpos(ctrl_pos.dim, src_p.x, src_p.y, src_p.z)
+    let .Some(smv) = world.movers.remove(src_dp) else {
+        world.mover_ctrls.insert(ctrl_pos, move mc)
+        return (false, "Source mover missing!")
+    }
+    mc.energy -= rf
+    mc.status = "Moving to ${dest_name}"
+    begin_mover_hop(mut cat, mut world.mover_owner, src_dp, mut smv, first, move rest, dest_name, tick)
+    world.movers.insert(src_dp, move smv)
+    world.mover_ctrls.insert(ctrl_pos, move mc)
+    world.dirty = true
+    (true, "Moving to ${dest_name}")
+}
+
+/// Ticks all active Movers (moves grabbed entities, updates looping sound, completes hops).
+/// Returns `true` if any Mover changed state/visuals.
+pub fn tick_movers(
+    mut srv: ServerState,
+    mut cat: BlockCatalog,
+    tick: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if srv.world.movers.is_empty() { return false }
+    let kv: [DimPos] = srv.world.movers.keys_view()
+    let keys: Vec<DimPos> = Vec.with_capacity<DimPos>(kv.len())
+    let i: u64 = 0u64
+    while i < kv.len() { keys.push(kv[i]); i += 1u64 }
+
+    let inv_sid: u32 = ensure_inv_mover_sid(mut srv, mut cat)
+    let any_changed: bool = false
+    i = 0u64
+    while i < keys.len() {
+        let dp: DimPos = keys[i]
+        i += 1u64
+        let is_mov: bool = match srv.world.movers.get_view(dp) { .Some(m) => m.moving, .None => false }
+        if !is_mov { continue }
+        let .Some(mv) = srv.world.movers.remove(dp) else { continue }
+        let elapsed: u64 = if tick >= mv.start_tick { tick - mv.start_tick } else { 0u64 }
+        let dur: u64 = if mv.duration_ticks == 0u64 { 1u64 } else { mv.duration_ticks }
+        let t: f64 = if elapsed >= dur { 1.0f64 } else { elapsed.to_f64() / dur.to_f64() }
+        let cx: f64 = dp.x.to_f64() + (mv.dest.x - dp.x).to_f64() * t
+        let cy: f64 = dp.y.to_f64() + (mv.dest.y - dp.y).to_f64() * t
+        let cz: f64 = dp.z.to_f64() + (mv.dest.z - dp.z).to_f64() * t
+
+        // Move grabbed entities (honoring `want_unmount`).
+        let kept: Vec<GrabbedEntity> = Vec.with_capacity<GrabbedEntity>(mv.grabbed.len())
+        let g: u64 = 0u64
+        while g < mv.grabbed.len() {
+            let ge: GrabbedEntity = mv.grabbed[g]
+            g += 1u64
+            if ge.is_player {
+                let pid: u32 = (ge.entity_bits & 0xFFFF_FFFFu64).to_u32()
+                if srv.want_unmount.contains(pid) {
+                    let _ = srv.want_unmount.remove(pid)
+                    continue
+                }
+            }
+            let eid: ai.EntityId = ai.EntityId { bits: ge.entity_bits }
+            if marrow.WorldRead.entity_get(eid) is .Some(ei) {
+                let _ = marrow.WorldWrite.entity_set_pose(eid, cx + ge.rel_x, cy + ge.rel_y, cz + ge.rel_z, ei.yaw, ei.pitch)
+                kept.push(ge)
+            }
+        }
+        mv.grabbed = move kept
+
+        if elapsed < dur {
+            if mv.sound_active {
+                marrow.WorldWrite.play_sound(
+                    id_hash(SND_MOVER_LOOP_FULL), mover_voice_id(dp), dp.dim,
+                    marrow.Vec3d { x: cx + 0.5f64, y: cy + 0.5f64, z: cz + 0.5f64 },
+                    0.7f32, 1.0f32, wire.SOUND_LOOP | wire.SOUND_UPDATE,
+                )
+            }
+            srv.world.movers.insert(dp, move mv)
+            continue
+        }
+
+        // Arrived at `mv.dest`!
+        mover_stop_sound(dp, mut mv)
+        let dst_dp: DimPos = dpos(dp.dim, mv.dest.x, mv.dest.y, mv.dest.z)
+        let card: SavedStack = std.mem.replace<SavedStack>(mut mv.slot_card, SavedStack.empty())
+        let rem_path: Vec<Pos3> = std.mem.replace<Vec<Pos3>>(mut mv.path, Vec.new<Pos3>())
+        let fname: str = mv.final_dest_name.clone()
+        mv.moving = false
+        mv.final_dest_name = ""
+        mv.grabbed.clear()
+        mv.visual_rev += 1u32
+
+        if srv.world.movers.remove(dst_dp) is .Some(dmv) {
+            if dmv.slot_card.is_empty() {
+                dmv.slot_card = move card
+                if !rem_path.is_empty() {
+                    let nxt: Pos3 = rem_path[0u64]
+                    let rest: Vec<Pos3> = Vec.with_capacity<Pos3>(rem_path.len() - 1u64)
+                    let k: u64 = 1u64
+                    while k < rem_path.len() { rest.push(rem_path[k]); k += 1u64 }
+                    begin_mover_hop(mut cat, mut srv.world.mover_owner, dst_dp, mut dmv, nxt, move rest, fname, tick)
+                } else {
+                    mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, dst_dp, mut dmv)
+                }
+                srv.world.movers.insert(dst_dp, move dmv)
+            } else {
+                // Destination became occupied mid-flight: keep vehicle safely at source (zero void!).
+                mv.slot_card = move card
+                mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, dp, mut mv)
+                srv.world.movers.insert(dst_dp, move dmv)
+            }
+        } else {
+            // Destination was broken mid-flight: return card safely to source.
+            mv.slot_card = move card
+            mover_place_parked(inv_sid, mut cat, mut srv.world.mover_owner, dp, mut mv)
+        }
+        srv.world.movers.insert(dp, move mv)
+        srv.world.dirty = true
+        any_changed = true
+    }
+    srv.want_unmount = Set.new<u32>()
+    any_changed
+}
+
+/// Collects `MoverNodeRow` list for a `MoverController` at `ctrl_pos`.
+pub fn collect_mover_nodes(world: WorldData, ctrl_pos: DimPos) -> Vec<MoverNodeRow> {
+    let out: Vec<MoverNodeRow> = Vec.new<MoverNodeRow>()
+    let .Some(mc) = world.mover_ctrls.get_view(ctrl_pos) else { return out }
+    let i: u64 = 0u64
+    while i < mc.nodes.len() && out.len() < 64u64 {
+        let np: Pos3 = mc.nodes[i]
+        i += 1u64
+        if world.movers.get_view(dpos(ctrl_pos.dim, np.x, np.y, np.z)) is .Some(mv) {
+            let vname: str = if mv.slot_card.is_empty() {
+                ""
+            } else {
+                let vd: VehicleData = read_vehicle_saved(mv.slot_card)
+                if vd.name.is_empty() { "Vehicle" } else { vd.name }
+            }
+            out.push(MoverNodeRow {
+                pos: np,
+                name: if mv.name.is_empty() { "${np.x},${np.y},${np.z}" } else { mv.name.clone() },
+                offset: mv.offset,
+                vehicle: vname,
+                moving: mv.moving,
+            })
+        }
+    }
+    out
+}
+
+/// Counts set bits in `conn_mask` (`0..=6`).
+@budget(max_heap_allocs: 0)
+pub fn count_conn_bits(mask: u8) -> u8 {
+    let c: u8 = 0u8
+    let i: u8 = 0u8
+    while i < 6u8 {
+        if (mask & (1u8 << i)) != 0u8 { c += 1u8 }
+        i += 1u8
+    }
+    c
+}

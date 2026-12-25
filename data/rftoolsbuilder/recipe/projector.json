@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "E": "minecraft:glowstone_dust",
+    "F": "#rftoolsbuilder:machine_frames",
+    "X": "#rftoolsbuilder:infused_diamonds",
+    "o": "#c:ender_pearls",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    "XoX",
+    "EFE",
+    "XrX"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:projector"
+  }
+}

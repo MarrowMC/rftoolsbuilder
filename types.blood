@@ -1,0 +1,1625 @@
+namespace rftoolsbuilder
+
+// Core value types, item component models, machine states, world persistence
+// state, client session state, server runtime state, and block/item lookup cache.
+
+/// 3D integer block coordinate (dimension-less).
+@derive(Copy, Eq, Hash)
+pub struct Pos3 {
+    /// X coordinate.
+    pub x: i32
+    /// Y coordinate.
+    pub y: i32
+    /// Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `Pos3`.
+@budget(max_heap_allocs: 0)
+pub fn pos3(x: i32, y: i32, z: i32) -> Pos3 {
+    Pos3 { x, y, z }
+}
+
+/// Dimension-qualified 3D integer block coordinate.
+@derive(Copy, Eq, Hash)
+pub struct DimPos {
+    /// Dimension ID (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// X coordinate.
+    pub x: i32
+    /// Y coordinate.
+    pub y: i32
+    /// Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `DimPos`.
+@budget(max_heap_allocs: 0)
+pub fn dpos(dim: i32, x: i32, y: i32, z: i32) -> DimPos {
+    DimPos { dim, x, y, z }
+}
+
+/// Extracts the `Pos3` of a `DimPos`.
+@budget(max_heap_allocs: 0)
+pub fn DimPos.xyz(p: DimPos) -> Pos3 {
+    Pos3 { x: p.x, y: p.y, z: p.z }
+}
+
+/// Returns `p` offset by `(dx, dy, dz)`.
+@budget(max_heap_allocs: 0)
+pub fn DimPos.offset(p: DimPos, dx: i32, dy: i32, dz: i32) -> DimPos {
+    DimPos { dim: p.dim, x: p.x + dx, y: p.y + dy, z: p.z + dz }
+}
+
+/// Returns the `(dx, dy, dz)` unit step for a canonical face `0..=5` (`D, U, N, S, W, E`).
+@budget(max_heap_allocs: 0)
+pub fn face_delta(face: u8) -> (i32, i32, i32) {
+    match face {
+        0u8 => (0i32, -1i32, 0i32),
+        1u8 => (0i32, 1i32, 0i32),
+        2u8 => (0i32, 0i32, -1i32),
+        3u8 => (0i32, 0i32, 1i32),
+        4u8 => (-1i32, 0i32, 0i32),
+        5u8 => (1i32, 0i32, 0i32),
+        _ => (0i32, 0i32, 0i32),
+    }
+}
+
+/// Returns the opposite face for `0..=5`.
+@budget(max_heap_allocs: 0)
+pub fn face_opposite(face: u8) -> u8 {
+    match face {
+        0u8 => 1u8,
+        1u8 => 0u8,
+        2u8 => 3u8,
+        3u8 => 2u8,
+        4u8 => 5u8,
+        5u8 => 4u8,
+        _ => prim.FACE_NONE,
+    }
+}
+
+/// Persisted item stack carrying canonical `MCP1` bytes so metadata survives save/reload
+/// even after host `meta_id` tables reset.
+pub struct SavedStack {
+    /// Canonical item `xxh64("ns:path", 0)` (`0` when empty).
+    pub item_hash: u64
+    /// Stack count (`0` when empty).
+    pub count: u32
+    /// Live host-interned `meta_id` (`0` when empty or not yet re-interned).
+    pub meta_id: u32
+    /// Raw canonical unwrapped `MCP1` bytes (empty when `meta_id == 0`).
+    pub mcp1: Vec<u8>
+}
+
+/// Returns an empty `SavedStack`.
+pub fn SavedStack.empty() -> SavedStack {
+    SavedStack { item_hash: 0u64, count: 0u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+}
+
+/// Returns `true` when `s` holds no items.
+@budget(max_heap_allocs: 0)
+pub fn SavedStack.is_empty(s: SavedStack) -> bool {
+    s.item_hash == 0u64 || s.count == 0u32
+}
+
+/// Deep-copies a `SavedStack`.
+pub fn SavedStack.clone_stack(s: SavedStack) -> SavedStack {
+    if s.is_empty() { return SavedStack.empty() }
+    let b: Vec<u8> = Vec.with_capacity<u8>(s.mcp1.len())
+    let i: u64 = 0u64
+    while i < s.mcp1.len() {
+        b.push(s.mcp1[i])
+        i += 1u64
+    }
+    SavedStack { item_hash: s.item_hash, count: s.count, meta_id: s.meta_id, mcp1: move b }
+}
+
+/// Returns `true` when two non-empty `SavedStack`s share identical item and component identity.
+@budget(max_heap_allocs: 0)
+pub fn SavedStack.same_item(a: SavedStack, b: SavedStack) -> bool {
+    if a.item_hash != b.item_hash { return false }
+    if a.mcp1.len() != b.mcp1.len() { return false }
+    if a.mcp1.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < a.mcp1.len() {
+            if a.mcp1[i] != b.mcp1[i] { return false }
+            i += 1u64
+        }
+        return true
+    }
+    a.meta_id == b.meta_id
+}
+
+/// Lightweight `(item_hash, count, meta_id)` slot view sent in GUI snapshots.
+@derive(Copy, Eq)
+pub struct SlotSnap {
+    /// Canonical item `xxh64`.
+    pub item_hash: u64
+    /// Stack count.
+    pub count: u32
+    /// Live `meta_id`.
+    pub meta_id: u32
+}
+
+/// Returns an empty `SlotSnap`.
+@budget(max_heap_allocs: 0)
+pub fn SlotSnap.empty() -> SlotSnap {
+    SlotSnap { item_hash: 0u64, count: 0u32, meta_id: 0u32 }
+}
+
+// --- Item component data models ---
+
+/// Modifier applied to a single child slot in a Composer / `SHAPE_COMPOSITION`.
+@derive(Copy, Eq)
+pub struct ShapeModifier {
+    /// Boolean operation (`Union`, `Subtract`, `Intersect`).
+    pub op: ShapeOp
+    /// Flip vertically inside the child's transformed bounds.
+    pub flip_y: bool
+    /// Axis-swap rotation (`None`, `X`, `Y`, `Z`).
+    pub rot: ShapeRot
+}
+
+/// Default `ShapeModifier` (`Union`, no flip, no rotation).
+@budget(max_heap_allocs: 0)
+pub fn ShapeModifier.default() -> ShapeModifier {
+    ShapeModifier { op: .Union, flip_y: false, rot: .None }
+}
+
+/// One flat child entry in a `ShapeCardData` composition (bounded to `COMPOSER_SLOTS = 9`).
+@derive(Copy, Eq)
+pub struct ShapeChild {
+    /// Child shape kind (non-recursive: `Composition` children are ignored).
+    pub shape: ShapeKind
+    /// Whether child is solid (`true`) or hollow (`false`).
+    pub solid: bool
+    /// Child dimension `(dx, dy, dz)`.
+    pub dim: Pos3
+    /// Child offset `(ox, oy, oz)`.
+    pub offset: Pos3
+    /// Referenced scan ID when `shape == .Scan` (`0` otherwise).
+    pub scan_id: i32
+    /// Boolean/flip/rotation modifier.
+    pub modifier: ShapeModifier
+    /// Optional ghost material item/block `xxh64` (`0` for none).
+    pub ghost_item_hash: u64
+}
+
+/// Corner-selection mode: idle.
+pub const MARK_NONE: u8 = 0u8
+/// Corner-selection mode: waiting for first corner.
+pub const MARK_CORNER1: u8 = 1u8
+/// Corner-selection mode: waiting for second corner.
+pub const MARK_CORNER2: u8 = 2u8
+
+/// Serialized component data for all 11 Shape Cards and `space_chamber_card`.
+pub struct ShapeCardData {
+    /// Linked Space Chamber channel (`-1` when unset).
+    pub channel: i32
+    /// Selected shape.
+    pub shape: ShapeKind
+    /// `true` for solid, `false` for hollow border.
+    pub solid: bool
+    /// Box dimensions `(dx, dy, dz)` (default `5, 5, 5`).
+    pub dim: Pos3
+    /// Offset relative to the hosting machine (default `0, 0, 0`).
+    pub offset: Pos3
+    /// Bitmask of `VOID_*` materials to discard during quarrying.
+    pub void_mask: u8
+    /// Whether `void_mask` also matches common block tags.
+    pub tag_matching: bool
+    /// Referenced `ScanData` ID when `shape == .Scan` (`0` when none).
+    pub scan_id: i32
+    /// Optional ghost material item hash (`0` when none).
+    pub ghost_item_hash: u64
+    /// Interactive corner-selection state (`MARK_*`).
+    pub mark_mode: u8
+    /// Whether `mark_builder` is valid.
+    pub has_mark_builder: bool
+    /// Builder block selected via sneak-RMB.
+    pub mark_builder: DimPos
+    /// Whether `mark_corner1` is valid.
+    pub has_mark_corner1: bool
+    /// First selected corner.
+    pub mark_corner1: Pos3
+    /// Composition children (up to `COMPOSER_SLOTS`).
+    pub children: Vec<ShapeChild>
+}
+
+/// Returns default `ShapeCardData` (matches upstream `5x5x5` hollow `Box` at offset `0,0,0`).
+pub fn ShapeCardData.default() -> ShapeCardData {
+    ShapeCardData {
+        channel: -1i32,
+        shape: .Box,
+        solid: false,
+        dim: pos3(5i32, 5i32, 5i32),
+        offset: pos3(0i32, 0i32, 0i32),
+        void_mask: 0u8,
+        tag_matching: false,
+        scan_id: 0i32,
+        ghost_item_hash: 0u64,
+        mark_mode: MARK_NONE,
+        has_mark_builder: false,
+        mark_builder: dpos(0i32, 0i32, 0i32, 0i32),
+        has_mark_corner1: false,
+        mark_corner1: pos3(0i32, 0i32, 0i32),
+        children: Vec.new<ShapeChild>(),
+    }
+}
+
+/// Deep-copies `ShapeCardData`.
+pub fn ShapeCardData.clone_data(d: ShapeCardData) -> ShapeCardData {
+    let ch: Vec<ShapeChild> = Vec.with_capacity<ShapeChild>(d.children.len())
+    let i: u64 = 0u64
+    while i < d.children.len() {
+        ch.push(d.children[i])
+        i += 1u64
+    }
+    ShapeCardData {
+        channel: d.channel,
+        shape: d.shape,
+        solid: d.solid,
+        dim: d.dim,
+        offset: d.offset,
+        void_mask: d.void_mask,
+        tag_matching: d.tag_matching,
+        scan_id: d.scan_id,
+        ghost_item_hash: d.ghost_item_hash,
+        mark_mode: d.mark_mode,
+        has_mark_builder: d.has_mark_builder,
+        mark_builder: d.mark_builder,
+        has_mark_corner1: d.has_mark_corner1,
+        mark_corner1: d.mark_corner1,
+        children: move ch,
+    }
+}
+
+/// One ghost entry in a `FilterModule`.
+@derive(Copy, Eq)
+pub struct FilterEntry {
+    /// Canonical item `xxh64` (`0` when empty).
+    pub item_hash: u64
+    /// Captured `meta_id` hash (`xxh64` of `MCP1` bytes, `0` when plain).
+    pub comp_hash: u64
+    /// Captured item damage value (when `match_damage` is enabled).
+    pub damage: u32
+    /// `xxh64` of the item's namespace prefix (when `match_mod` is enabled).
+    pub ns_hash: u64
+}
+
+/// Empty `FilterEntry`.
+@budget(max_heap_allocs: 0)
+pub fn FilterEntry.empty() -> FilterEntry {
+    FilterEntry { item_hash: 0u64, comp_hash: 0u64, damage: 0u32, ns_hash: 0u64 }
+}
+
+/// Serialized component data for `rftoolsbuilder:filter_module` (30 ghost slots).
+pub struct FilterData {
+    /// `true` for blacklist, `false` for whitelist.
+    pub blacklist: bool
+    /// Match item durability/damage.
+    pub match_damage: bool
+    /// Match item data components (`MCP1`).
+    pub match_components: bool
+    /// Match item mod namespace instead of exact item ID.
+    pub match_mod: bool
+    /// Exactly `FILTER_SLOTS` (30) ghost entries.
+    pub entries: Vec<FilterEntry>
+}
+
+/// Returns a default empty `FilterData` (whitelist, 30 empty ghost slots).
+pub fn FilterData.default() -> FilterData {
+    let v: Vec<FilterEntry> = Vec.with_capacity<FilterEntry>(FILTER_SLOTS)
+    let i: u64 = 0u64
+    while i < FILTER_SLOTS {
+        v.push(FilterEntry.empty())
+        i += 1u64
+    }
+    FilterData {
+        blacklist: false,
+        match_damage: false,
+        match_components: false,
+        match_mod: false,
+        entries: move v,
+    }
+}
+
+/// Deep-copies `FilterData`.
+pub fn FilterData.clone_data(d: FilterData) -> FilterData {
+    let v: Vec<FilterEntry> = Vec.with_capacity<FilterEntry>(FILTER_SLOTS)
+    let i: u64 = 0u64
+    while i < FILTER_SLOTS {
+        if i < d.entries.len() { v.push(d.entries[i]) } else { v.push(FilterEntry.empty()) }
+        i += 1u64
+    }
+    FilterData {
+        blacklist: d.blacklist,
+        match_damage: d.match_damage,
+        match_components: d.match_components,
+        match_mod: d.match_mod,
+        entries: move v,
+    }
+}
+
+/// Serialized component data for `rftoolsbuilder:smartwrench`.
+@derive(Copy, Eq)
+pub struct WrenchData {
+    /// `true` when in Select mode (for linking disjoint shield sections), `false` for Wrench mode.
+    pub select_mode: bool
+    /// Whether `selected` holds a valid block position.
+    pub has_selected: bool
+    /// Currently selected block (e.g. a Shield Projector).
+    pub selected: DimPos
+}
+
+/// Default `WrenchData` (Wrench mode, nothing selected).
+@budget(max_heap_allocs: 0)
+pub fn WrenchData.default() -> WrenchData {
+    WrenchData { select_mode: false, has_selected: false, selected: dpos(0i32, 0i32, 0i32, 0i32) }
+}
+
+/// One block inside a `VehicleCard` (relative coordinates `0..16`, palette index).
+@derive(Copy, Eq)
+pub struct VehicleBlock {
+    /// Relative X (`0..15`).
+    pub rx: u8
+    /// Relative Y (`0..15`).
+    pub ry: u8
+    /// Relative Z (`0..15`).
+    pub rz: u8
+    /// Index into `VehicleData.palette`.
+    pub pal_idx: u16
+}
+
+/// Serialized component data for `rftoolsbuilder:vehicle_card`.
+pub struct VehicleData {
+    /// Display name of the vehicle.
+    pub name: str
+    /// Active desired destination Mover name (empty when idle).
+    pub desired_dest: str
+    /// Canonical `BlockState` name palette (e.g. `"minecraft:oak_planks"`).
+    pub palette: Vec<str>
+    /// Non-air relative blocks (up to `16 * 16 * 16 = 4096`).
+    pub blocks: Vec<VehicleBlock>
+}
+
+/// Empty `VehicleData`.
+pub fn VehicleData.default() -> VehicleData {
+    VehicleData {
+        name: "",
+        desired_dest: "",
+        palette: Vec.new<str>(),
+        blocks: Vec.new<VehicleBlock>(),
+    }
+}
+
+/// Deep-copies `VehicleData`.
+pub fn VehicleData.clone_data(d: VehicleData) -> VehicleData {
+    let pal: Vec<str> = Vec.with_capacity<str>(d.palette.len())
+    let i: u64 = 0u64
+    while i < d.palette.len() { pal.push(d.palette[i].clone()); i += 1u64 }
+    let bl: Vec<VehicleBlock> = Vec.with_capacity<VehicleBlock>(d.blocks.len())
+    let j: u64 = 0u64
+    while j < d.blocks.len() { bl.push(d.blocks[j]); j += 1u64 }
+    VehicleData {
+        name: d.name.clone(),
+        desired_dest: d.desired_dest.clone(),
+        palette: move pal,
+        blocks: move bl,
+    }
+}
+
+/// Serialized component data for `vehicle_control_module` and `vehicle_status_module`.
+@derive(Copy, Eq)
+pub struct VehicleModuleData {
+    /// Whether `target` is bound to a Mover or Mover Controller.
+    pub bound: bool
+    /// Bound Mover / Mover Controller position.
+    pub target: DimPos
+}
+
+/// Default unbound `VehicleModuleData`.
+@budget(max_heap_allocs: 0)
+pub fn VehicleModuleData.default() -> VehicleModuleData {
+    VehicleModuleData { bound: false, target: dpos(0i32, 0i32, 0i32, 0i32) }
+}
+
+// --- Space Chamber & Scan repositories ---
+
+/// One registered Space Chamber channel (`SpaceChamberRepository`).
+@derive(Copy, Eq)
+pub struct ChamberChannel {
+    /// Channel ID (`>= 0`).
+    pub channel: i32
+    /// Dimension containing the chamber.
+    pub dim: i32
+    /// Inclusive interior minimum corner.
+    pub min_c: Pos3
+    /// Inclusive interior maximum corner.
+    pub max_c: Pos3
+    /// `true` once 8-corner validation succeeded.
+    pub valid: bool
+}
+
+/// One RLE-compressed world scan (`ScanDataManager`).
+/// Layout matches upstream: index = `x * dy * dz + z * dy + y`, `0` = air, `1..=254` = `palette[idx - 1]`.
+pub struct ScanData {
+    /// Unique scan ID (`>= 1`).
+    pub scan_id: i32
+    /// Monotonic revision counter bumped on each completed scan.
+    pub dirty_counter: u32
+    /// Dimensions `(dx, dy, dz)`.
+    pub dim: Pos3
+    /// Canonical `BlockState` name palette (max `254` entries, matching upstream 1-byte RLE).
+    pub palette: Vec<str>
+    /// `(count: u8, val: u8)` RLE pairs.
+    pub rle: Vec<u8>
+}
+
+/// Deep-copies `ScanData`.
+pub fn ScanData.clone_scan(s: ScanData) -> ScanData {
+    let pal: Vec<str> = Vec.with_capacity<str>(s.palette.len())
+    let i: u64 = 0u64
+    while i < s.palette.len() { pal.push(s.palette[i].clone()); i += 1u64 }
+    let r: Vec<u8> = Vec.with_capacity<u8>(s.rle.len())
+    let j: u64 = 0u64
+    while j < s.rle.len() { r.push(s.rle[j]); j += 1u64 }
+    ScanData {
+        scan_id: s.scan_id,
+        dirty_counter: s.dirty_counter,
+        dim: s.dim,
+        palette: move pal,
+        rle: move r,
+    }
+}
+
+// --- Machine states ---
+
+/// Builder machine state (`builder`).
+pub struct BuilderState {
+    /// Stored FE.
+    pub energy: i64
+    /// Infusion level (`0..=256`).
+    pub infuse: i32
+    /// Redstone control mode (default `.On`, matching upstream).
+    pub rs_mode: RedstoneMode
+    /// Previous tick enabled state (for rising-edge restart).
+    pub was_enabled: bool
+    /// Space Chamber operating mode.
+    pub mode: BuilderMode
+    /// Space Chamber anchor corner.
+    pub anchor: AnchorMode
+    /// Space Chamber rotation.
+    pub rotate: RotateMode
+    /// Suppress place/break sounds.
+    pub silent: bool
+    /// Show translucent `support_block` preview in world.
+    pub support_mode: bool
+    /// Move/swap entities alongside Space Chamber blocks.
+    pub entity_mode: bool
+    /// Loop continuously after finishing a pass.
+    pub loop_mode: bool
+    /// Wait (`true`) or skip (`false`) on missing block / full output inventory.
+    pub wait_mode: bool
+    /// Render active target wireframe box on nearby clients.
+    pub hilight_mode: bool
+    /// Slot 0: Shape Card or Space Chamber Card.
+    pub slot_card: SavedStack
+    /// Slot 1: Filter Module.
+    pub slot_filter: SavedStack
+    /// Whether `min_box`..`max_box` is computed and valid.
+    pub box_valid: bool
+    /// Inclusive minimum target corner (or source corner for Space Chamber).
+    pub min_box: Pos3
+    /// Inclusive maximum target corner.
+    pub max_box: Pos3
+    /// Whether `scan` cursor is currently active (`false` = finished/idle).
+    pub has_scan: bool
+    /// Current scan cursor position inside `min_box..=max_box`.
+    pub scan: Pos3
+    /// Total blocks processed in the current pass (for HUD/GUI).
+    pub done_count: u64
+    /// Total blocks in the current bounding box.
+    pub total_count: u64
+    /// Last status/error message (empty when OK).
+    pub last_error: str
+    /// Countdown timer for `Collect` mode.
+    pub collect_counter: i32
+    /// Buffered XP remainder (`0..=6`) awaiting `experience_bottle` conversion (7 XP/bottle).
+    pub collect_xp: i32
+    /// Overflow items buffered when adjacent inventories fill mid-drop (never voided!).
+    pub overflow: Vec<SavedStack>
+    /// Whether a chunk is currently force-loaded by this Builder.
+    pub has_forced_chunk: bool
+    /// Force-loaded chunk X.
+    pub forced_cx: i32
+    /// Force-loaded chunk Z.
+    pub forced_cz: i32
+    /// Last known owner player entity ID (`0` when offline/unknown).
+    pub owner_id: u32
+    /// Owner player name (for resolving online player ID after rejoin).
+    pub owner_name: str
+    /// Active support-block positions placed by this Builder (for exact cleanup).
+    pub support_placed: Vec<Pos3>
+}
+
+/// Creates a default `BuilderState`.
+pub fn BuilderState.new() -> BuilderState {
+    BuilderState {
+        energy: 0i64,
+        infuse: 0i32,
+        rs_mode: .On,
+        was_enabled: false,
+        mode: .Copy,
+        anchor: .Sw,
+        rotate: .Rot0,
+        silent: false,
+        support_mode: false,
+        entity_mode: false,
+        loop_mode: false,
+        wait_mode: true,
+        hilight_mode: false,
+        slot_card: SavedStack.empty(),
+        slot_filter: SavedStack.empty(),
+        box_valid: false,
+        min_box: pos3(0i32, 0i32, 0i32),
+        max_box: pos3(0i32, 0i32, 0i32),
+        has_scan: false,
+        scan: pos3(0i32, 0i32, 0i32),
+        done_count: 0u64,
+        total_count: 0u64,
+        last_error: "",
+        collect_counter: 10i32,
+        collect_xp: 0i32,
+        overflow: Vec.new<SavedStack>(),
+        has_forced_chunk: false,
+        forced_cx: 0i32,
+        forced_cz: 0i32,
+        owner_id: 0u32,
+        owner_name: "",
+        support_placed: Vec.new<Pos3>(),
+    }
+}
+
+/// Space Chamber Controller state (`space_chamber_controller`).
+@derive(Copy, Eq)
+pub struct ChamberCtrlState {
+    /// Assigned channel ID (`-1` when unassigned).
+    pub channel: i32
+    /// `true` when `min_c..=max_c` is validated.
+    pub valid: bool
+    /// Inclusive interior minimum corner.
+    pub min_c: Pos3
+    /// Inclusive interior maximum corner.
+    pub max_c: Pos3
+}
+
+/// Creates a new `ChamberCtrlState` with `channel`.
+@budget(max_heap_allocs: 0)
+pub fn ChamberCtrlState.new(channel: i32) -> ChamberCtrlState {
+    ChamberCtrlState { channel, valid: false, min_c: pos3(0i32, 0i32, 0i32), max_c: pos3(0i32, 0i32, 0i32) }
+}
+
+/// One ordered filter rule on a Shield Projector.
+pub struct ShieldFilter {
+    /// Target category.
+    pub kind: ShieldFilterKind
+    /// Bitmask of `SHIELD_ACT_*` (`0` = pass, `1` = solid, `2` = damage, `3` = solid+damage).
+    pub action: u8
+    /// Optional player name (only used when `kind == .Player`; empty = all players).
+    pub player_name: str
+}
+
+/// Deep-copies a `ShieldFilter`.
+pub fn ShieldFilter.clone_filter(f: ShieldFilter) -> ShieldFilter {
+    ShieldFilter { kind: f.kind, action: f.action, player_name: f.player_name.clone() }
+}
+
+/// One composed shield block coordinate relative to its Shield Projector.
+@derive(Copy, Eq)
+pub struct RelShieldBlock {
+    /// Relative X.
+    pub dx: i16
+    /// Relative Y.
+    pub dy: i16
+    /// Relative Z.
+    pub dz: i16
+    /// Original template color `0..=3` (`255` when composed from a Shape Card / air).
+    pub template_color: u8
+}
+
+/// Shield Projector state (`shield_block1..4`).
+pub struct ShieldState {
+    /// Tier `1..=4`.
+    pub tier: u8
+    /// Stored FE.
+    pub energy: i64
+    /// Infusion level (`0..=256`).
+    pub infuse: i32
+    /// Redstone control mode (default `.Ignored` or `.On` - upstream `RedstoneMode.REDSTONE_IGNORED`!).
+    pub rs_mode: RedstoneMode
+    /// Visual rendering mode.
+    pub render_mode: ShieldRenderMode
+    /// Animated texture variant.
+    pub texture: ShieldTex
+    /// Damage source mode.
+    pub damage_mode: DamageMode
+    /// Whether the shield blocks light (`FLAG_OPAQUE`).
+    pub block_light: bool
+    /// 24-bit RGB shield color (`0x00RRGGBB`, default `0x96FFC8`).
+    pub color: u32
+    /// Whether the shield blocks are currently composed (stored in `blocks`).
+    pub composed: bool
+    /// Whether the shield is currently powered and active in-world.
+    pub active: bool
+    /// Template color used when composed from templates (`0..=3`, or `255` for shape card).
+    pub template_color: u8
+    /// Slot 0: camouflage/mimic block.
+    pub slot_camo: SavedStack
+    /// Slot 1: optional Shape Card.
+    pub slot_shape: SavedStack
+    /// Slot 2: Dimensional Shards (for Looting bonus in Player damage mode).
+    pub slot_shard: SavedStack
+    /// Ordered filter rules (max 32).
+    pub filters: Vec<ShieldFilter>
+    /// Composed relative shield block positions.
+    pub blocks: Vec<RelShieldBlock>
+    /// Owner player name (for online player-attributed damage).
+    pub owner_name: str
+    /// Cached mimic `state_id` (`0` when not in `Mimic` mode or empty camo slot).
+    pub mimic_state_id: u32
+    /// Monotonic revision bumped whenever `blocks`, `active`, `render_mode`, `color`, or `mimic_state_id` changes.
+    pub visual_rev: u32
+    /// Last status message.
+    pub status: str
+}
+
+/// Creates a default `ShieldState` for `tier` (`1..=4`).
+pub fn ShieldState.new(tier: u8) -> ShieldState {
+    ShieldState {
+        tier: if tier < 1u8 { 1u8 } else if tier > 4u8 { 4u8 } else { tier },
+        energy: 0i64,
+        infuse: 0i32,
+        rs_mode: .Ignored,
+        render_mode: .Shield,
+        texture: .Shield,
+        damage_mode: .Generic,
+        block_light: false,
+        color: DEFAULT_SHIELD_COLOR,
+        composed: false,
+        active: false,
+        template_color: 255u8,
+        slot_camo: SavedStack.empty(),
+        slot_shape: SavedStack.empty(),
+        slot_shard: SavedStack.empty(),
+        filters: Vec.new<ShieldFilter>(),
+        blocks: Vec.new<RelShieldBlock>(),
+        owner_name: "",
+        mimic_state_id: 0u32,
+        visual_rev: 1u32,
+        status: "",
+    }
+}
+
+/// Scanner machine state (`scanner`).
+pub struct ScannerState {
+    /// Stored FE.
+    pub energy: i64
+    /// Infusion level (`0..=256`).
+    pub infuse: i32
+    /// Assigned `ScanData` ID (`0` when not yet scanned).
+    pub scan_id: i32
+    /// Scan box dimensions (default `5, 5, 5`).
+    pub data_dim: Pos3
+    /// Scan box offset relative to the Scanner (default `0, 0, 0`).
+    pub data_offset: Pos3
+    /// Slot 0: input Shape Card (defines area).
+    pub slot_in: SavedStack
+    /// Slot 1: output Shape Card (receives `SHAPE_SCAN` + `scan_id`).
+    pub slot_out: SavedStack
+    /// Slot 2: optional Filter Module.
+    pub slot_filter: SavedStack
+    /// Slot 3: optional modifier slot (reserved/stored).
+    pub slot_modifier: SavedStack
+    /// `true` while an incremental scan is in progress.
+    pub scanning: bool
+    /// Current linear voxel index (`0..dx*dy*dz`) during an active scan.
+    pub scan_cursor: u64
+    /// Progress percentage (`-1` when idle, `0..=100` while scanning).
+    pub progress_pct: i32
+    /// In-progress palette.
+    pub work_palette: Vec<str>
+    /// In-progress RLE buffer.
+    pub work_rle: Vec<u8>
+    /// In-progress run value (`0..=254`).
+    pub work_run_val: u8
+    /// In-progress run count (`0..=255`).
+    pub work_run_cnt: u8
+    /// Last status string.
+    pub status: str
+}
+
+/// Creates a default `ScannerState`.
+pub fn ScannerState.new() -> ScannerState {
+    ScannerState {
+        energy: 0i64,
+        infuse: 0i32,
+        scan_id: 0i32,
+        data_dim: pos3(5i32, 5i32, 5i32),
+        data_offset: pos3(0i32, 3i32, 0i32),
+        slot_in: SavedStack.empty(),
+        slot_out: SavedStack.empty(),
+        slot_filter: SavedStack.empty(),
+        slot_modifier: SavedStack.empty(),
+        scanning: false,
+        scan_cursor: 0u64,
+        progress_pct: -1i32,
+        work_palette: Vec.new<str>(),
+        work_rle: Vec.new<u8>(),
+        work_run_val: 0u8,
+        work_run_cnt: 0u8,
+        status: "",
+    }
+}
+
+/// Composer machine state (`composer`).
+pub struct ComposerState {
+    /// Slot 0: output Shape Card (written as `SHAPE_COMPOSITION`).
+    pub slot_out: SavedStack
+    /// 9 child Shape Card slots.
+    pub cards: Vec<SavedStack>
+    /// 9 ghost material item hashes (`0` when empty).
+    pub ghosts: [u64; 9]
+    /// 9 per-slot boolean/flip/rotation modifiers.
+    pub modifiers: [ShapeModifier; 9]
+    /// `true` when `slot_out` should be recomposed on the next tick.
+    pub dirty: bool
+}
+
+/// Creates a default `ComposerState`.
+pub fn ComposerState.new() -> ComposerState {
+    let cards: Vec<SavedStack> = Vec.with_capacity<SavedStack>(COMPOSER_SLOTS)
+    let i: u64 = 0u64
+    while i < COMPOSER_SLOTS { cards.push(SavedStack.empty()); i += 1u64 }
+    ComposerState {
+        slot_out: SavedStack.empty(),
+        cards: move cards,
+        ghosts: [0u64; 9],
+        modifiers: [ShapeModifier.default(); 9],
+        dirty: false,
+    }
+}
+
+/// One side's (N/S/W/E) redstone operation on a Projector.
+@derive(Copy, Eq)
+pub struct ProjectorSideOp {
+    /// Opcode executed while the side is powered.
+    pub op_on: ProjectorOp
+    /// Target value for `op_on` (scaled by 1, integer/float).
+    pub val_on: i32
+    /// Opcode executed while the side is unpowered.
+    pub op_off: ProjectorOp
+    /// Target value for `op_off`.
+    pub val_off: i32
+}
+
+/// Default no-op `ProjectorSideOp`.
+@budget(max_heap_allocs: 0)
+pub fn ProjectorSideOp.default() -> ProjectorSideOp {
+    ProjectorSideOp { op_on: .None, val_on: 0i32, op_off: .None, val_off: 0i32 }
+}
+
+/// Projector machine state (`projector`).
+pub struct ProjectorState {
+    /// Stored FE.
+    pub energy: i64
+    /// Infusion level (`0..=256`).
+    pub infuse: i32
+    /// Redstone control mode.
+    pub rs_mode: RedstoneMode
+    /// Slot 0: Shape Card to project.
+    pub slot_card: SavedStack
+    /// Scale percentage (`1..=100`, where `100` = `1.0` block/voxel, default `20` = `0.2`).
+    pub scale_int: i32
+    /// Vertical offset in hundredths of a block (`0..=500`, default `50` = `0.5`).
+    pub offset_int: i32
+    /// Rotation angle in degrees (`0..=359`).
+    pub angle_int: i32
+    /// Continuously rotate the projection.
+    pub auto_rotate: bool
+    /// Show animated horizontal scanline shimmer.
+    pub scanline: bool
+    /// Play subtle projector hum (client option).
+    pub sound: bool
+    /// Render projection in grayscale.
+    pub grayscale: bool
+    /// Render full `BlockState` models (awaits `GAP-BG2-03`).
+    pub render_models: bool
+    /// Whether the projector is currently actively projecting.
+    pub projecting: bool
+    /// Previous 4-bit N/S/W/E power mask (for rising-edge `SCAN` pulses).
+    pub prev_side_mask: u8
+    /// Per-side redstone operations (`0=N, 1=S, 2=W, 3=E`).
+    pub ops: [ProjectorSideOp; 4]
+    /// Monotonic visual revision.
+    pub visual_rev: u32
+}
+
+/// Creates a default `ProjectorState`.
+pub fn ProjectorState.new() -> ProjectorState {
+    ProjectorState {
+        energy: 0i64,
+        infuse: 0i32,
+        rs_mode: .Ignored,
+        slot_card: SavedStack.empty(),
+        scale_int: 20i32,
+        offset_int: 50i32,
+        angle_int: 0i32,
+        auto_rotate: true,
+        scanline: true,
+        sound: true,
+        grayscale: false,
+        render_models: false,
+        projecting: false,
+        prev_side_mask: 0u8,
+        ops: [ProjectorSideOp.default(); 4],
+        visual_rev: 1u32,
+    }
+}
+
+/// One entity currently grabbed and carried by a moving Mover.
+@derive(Copy, Eq)
+pub struct GrabbedEntity {
+    /// Live entity ID bits.
+    pub entity_bits: u64
+    /// `true` if player.
+    pub is_player: bool
+    /// Offset from the moving vehicle's origin at grab time (X).
+    pub rel_x: f64
+    /// Offset from the moving vehicle's origin at grab time (Y).
+    pub rel_y: f64
+    /// Offset from the moving vehicle's origin at grab time (Z).
+    pub rel_z: f64
+}
+
+/// Mover node state (`mover`).
+pub struct MoverState {
+    /// Platform/station name.
+    pub name: str
+    /// Slot 0: `vehicle_card`.
+    pub slot_card: SavedStack
+    /// Vehicle placement offset relative to this Mover (default `0, 1, 0`).
+    pub offset: Pos3
+    /// Whether `controller` is linked.
+    pub has_controller: bool
+    /// Linked `MoverController` position (same dimension).
+    pub controller: Pos3
+    /// Bitmask of connected faces (`0..=5`).
+    pub conn_mask: u8
+    /// Connected neighbor Mover positions per face (`0..=5`).
+    pub conns: [Pos3; 6]
+    /// `true` while this Mover is actively sending its vehicle to `dest`.
+    pub moving: bool
+    /// Next-hop destination Mover position.
+    pub dest: Pos3
+    /// Remaining multi-hop path after `dest`.
+    pub path: Vec<Pos3>
+    /// Final destination station name.
+    pub final_dest_name: str
+    /// Server tick when the current hop started.
+    pub start_tick: u64
+    /// Duration of the current hop in ticks.
+    pub duration_ticks: u64
+    /// Currently placed `invisible_mover` world coordinates for a parked vehicle.
+    pub parked_blocks: Vec<Pos3>
+    /// Entities grabbed during the current hop.
+    pub grabbed: Vec<GrabbedEntity>
+    /// Whether the looping `mover_loop` sound voice is active.
+    pub sound_active: bool
+    /// Monotonic visual revision.
+    pub visual_rev: u32
+}
+
+/// Creates a default `MoverState`.
+pub fn MoverState.new() -> MoverState {
+    MoverState {
+        name: "",
+        slot_card: SavedStack.empty(),
+        offset: pos3(0i32, 1i32, 0i32),
+        has_controller: false,
+        controller: pos3(0i32, 0i32, 0i32),
+        conn_mask: 0u8,
+        conns: [pos3(0i32, 0i32, 0i32); 6],
+        moving: false,
+        dest: pos3(0i32, 0i32, 0i32),
+        path: Vec.new<Pos3>(),
+        final_dest_name: "",
+        start_tick: 0u64,
+        duration_ticks: 0u64,
+        parked_blocks: Vec.new<Pos3>(),
+        grabbed: Vec.new<GrabbedEntity>(),
+        sound_active: false,
+        visual_rev: 1u32,
+    }
+}
+
+/// Mover Controller state (`mover_controller`).
+pub struct MoverCtrlState {
+    /// Stored FE.
+    pub energy: i64
+    /// Infusion level (`0..=256`).
+    pub infuse: i32
+    /// Discovered Mover node positions in this controller's network (same dimension).
+    pub nodes: Vec<Pos3>
+    /// Selected vehicle name.
+    pub selected_vehicle: str
+    /// Whether a node is selected for offset editing / dispatch.
+    pub has_selected_node: bool
+    /// Selected node position.
+    pub selected_node: Pos3
+    /// Last status message.
+    pub status: str
+}
+
+/// Creates a default `MoverCtrlState`.
+pub fn MoverCtrlState.new() -> MoverCtrlState {
+    MoverCtrlState {
+        energy: 0i64,
+        infuse: 0i32,
+        nodes: Vec.new<Pos3>(),
+        selected_vehicle: "",
+        has_selected_node: false,
+        selected_node: pos3(0i32, 0i32, 0i32),
+        status: "",
+    }
+}
+
+/// Vehicle Builder state (`vehicle_builder`).
+pub struct VehicleBuilderState {
+    /// Slot 0: linked `space_chamber_card`.
+    pub slot_space: SavedStack
+    /// Slot 1: `vehicle_card`.
+    pub slot_vehicle: SavedStack
+    /// Desired vehicle name.
+    pub vehicle_name: str
+    /// Horizontal rotation applied when baking the vehicle.
+    pub rotate: RotateMode
+    /// Last status message.
+    pub status: str
+}
+
+/// Creates a default `VehicleBuilderState`.
+pub fn VehicleBuilderState.new() -> VehicleBuilderState {
+    VehicleBuilderState {
+        slot_space: SavedStack.empty(),
+        slot_vehicle: SavedStack.empty(),
+        vehicle_name: "Vehicle",
+        rotate: .Rot0,
+        status: "",
+    }
+}
+
+// --- WorldData, ServerState, ClientState, BlockCatalog ---
+
+/// Complete persisted per-world state (`RFTW` v1).
+pub struct WorldData {
+    /// Next auto-assigned Space Chamber channel ID.
+    pub next_channel: i32
+    /// Next auto-assigned ScanData ID (`>= 1`).
+    pub next_scan_id: i32
+    /// Registered Space Chamber channels.
+    pub chambers: Map<i32, ChamberChannel>
+    /// Stored RLE scans.
+    pub scans: Map<i32, ScanData>
+    /// Builders keyed by `DimPos`.
+    pub builders: Map<DimPos, BuilderState>
+    /// Space Chamber Controllers keyed by `DimPos`.
+    pub chamber_ctrls: Map<DimPos, ChamberCtrlState>
+    /// Shield Projectors keyed by `DimPos`.
+    pub shields: Map<DimPos, ShieldState>
+    /// Scanners keyed by `DimPos`.
+    pub scanners: Map<DimPos, ScannerState>
+    /// Composers keyed by `DimPos`.
+    pub composers: Map<DimPos, ComposerState>
+    /// Projectors keyed by `DimPos`.
+    pub projectors: Map<DimPos, ProjectorState>
+    /// Movers keyed by `DimPos`.
+    pub movers: Map<DimPos, MoverState>
+    /// Mover Controllers keyed by `DimPos`.
+    pub mover_ctrls: Map<DimPos, MoverCtrlState>
+    /// Vehicle Builders keyed by `DimPos`.
+    pub vehicle_builders: Map<DimPos, VehicleBuilderState>
+    /// Reverse index: active `shielding_*` block `DimPos` -> owning Shield Projector `DimPos`.
+    pub shield_owner: Map<DimPos, DimPos>
+    /// Reverse index: parked `invisible_mover` block `DimPos` -> owning Mover `DimPos`.
+    pub mover_owner: Map<DimPos, DimPos>
+    /// Dirty flag for saving.
+    pub dirty: bool
+}
+
+/// Creates an empty `WorldData`.
+pub fn WorldData.new() -> WorldData {
+    WorldData {
+        next_channel: 0i32,
+        next_scan_id: 1i32,
+        chambers: Map.new<i32, ChamberChannel>(),
+        scans: Map.new<i32, ScanData>(),
+        builders: Map.new<DimPos, BuilderState>(),
+        chamber_ctrls: Map.new<DimPos, ChamberCtrlState>(),
+        shields: Map.new<DimPos, ShieldState>(),
+        scanners: Map.new<DimPos, ScannerState>(),
+        composers: Map.new<DimPos, ComposerState>(),
+        projectors: Map.new<DimPos, ProjectorState>(),
+        movers: Map.new<DimPos, MoverState>(),
+        mover_ctrls: Map.new<DimPos, MoverCtrlState>(),
+        vehicle_builders: Map.new<DimPos, VehicleBuilderState>(),
+        shield_owner: Map.new<DimPos, DimPos>(),
+        mover_owner: Map.new<DimPos, DimPos>(),
+        dirty: false,
+    }
+}
+
+/// Per-player C2S rate-limit bucket (max 120 packets per 20-tick window).
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Window start tick.
+    pub window_tick: u64
+    /// Packets accepted in this window.
+    pub count: u32
+}
+
+/// Tracks which machine/item screen a player currently has open on the server, plus carried cursor stack.
+pub struct OpenSession {
+    /// Active `SCREEN_*` ID.
+    pub screen_id: u16
+    /// Backing machine position (when a machine GUI is open).
+    pub pos: DimPos
+    /// Backing player inventory slot (when an item GUI is open, e.g. `ShapeCard` / `FilterModule`).
+    pub item_slot: u16
+    /// `true` when `SCREEN_SHAPE_CARD` was opened from a Builder's `SLOT_TAB`.
+    pub from_builder: bool
+    /// Server-authoritative carried cursor stack (refunded on close/break/disconnect).
+    pub cursor: SavedStack
+}
+
+/// Authoritative server-side runtime state.
+pub struct ServerState {
+    /// Active server configuration.
+    pub cfg: RftbConfig
+    /// Persisted world data.
+    pub world: WorldData
+    /// Open container/GUI sessions keyed by `player_id`.
+    pub sessions: Map<u32, OpenSession>
+    /// Per-player C2S packet rate limiters.
+    pub rate: Map<u32, RateBucket>
+    /// Players who requested unmount from a moving Mover via keybind.
+    pub want_unmount: Set<u32>
+    /// `true` after `on_world_load` until all `PortBus` endpoints are re-registered.
+    pub ports_need_sync: bool
+    /// `true` when visual snapshots (shield mimics, projectors, movers, builder HUDs) should broadcast.
+    pub visuals_dirty: bool
+    /// Tick counter of last periodic visual/GUI sync.
+    pub last_sync_tick: u64
+    /// Cached `support_block` state IDs `[ok, warn, error]` (`0` = unresolved).
+    pub support_sids: [u32; 3]
+    /// Cached `invisible_mover` state ID (`0` = unresolved).
+    pub inv_mover_sid: u32
+}
+
+/// Creates a fresh `ServerState`.
+pub fn ServerState.new() -> ServerState {
+    ServerState {
+        cfg: RftbConfig.default(),
+        world: WorldData.new(),
+        sessions: Map.new<u32, OpenSession>(),
+        rate: Map.new<u32, RateBucket>(),
+        want_unmount: Set.new<u32>(),
+        ports_need_sync: false,
+        visuals_dirty: false,
+        last_sync_tick: 0u64,
+        support_sids: [0u32; 3],
+        inv_mover_sid: 0u32,
+    }
+}
+
+// --- Client-side visual & GUI snapshots ---
+
+/// One row in `GuiChamberDetails`.
+pub struct ChamberDetailRow {
+    /// Item hash for icon (`0` for entities).
+    pub item_hash: u64
+    /// Display label.
+    pub label: str
+    /// Count of blocks or entities.
+    pub count: u32
+    /// Total FE cost.
+    pub cost: i64
+    /// `true` for an entity row.
+    pub is_entity: bool
+}
+
+/// One node row in `GuiMoverController` / `GuiVehicleModule`.
+pub struct MoverNodeRow {
+    /// Mover position.
+    pub pos: Pos3
+    /// Station name.
+    pub name: str
+    /// Vehicle offset.
+    pub offset: Pos3
+    /// Parked/moving vehicle name (empty if none).
+    pub vehicle: str
+    /// `true` if currently moving.
+    pub moving: bool
+}
+
+/// Client-side 3D visual record for a Builder (hilight box + floating HUD).
+pub struct ClientBuilderVis {
+    /// Builder position.
+    pub pos: DimPos
+    /// Show wireframe box.
+    pub hilight: bool
+    /// Whether `min_box..=max_box` is valid.
+    pub box_valid: bool
+    /// Min corner.
+    pub min_box: Pos3
+    /// Max corner.
+    pub max_box: Pos3
+    /// Whether `scan` is active.
+    pub has_scan: bool
+    /// Current scan block.
+    pub scan: Pos3
+    /// Short HUD line 1 (mode/card).
+    pub line1: str
+    /// Short HUD line 2 (progress/error).
+    pub line2: str
+}
+
+/// Client-side 3D visual record for a Shield Projector's mimic blocks.
+pub struct ClientShieldVis {
+    /// Projector position.
+    pub pos: DimPos
+    /// Revision last received.
+    pub rev: u32
+    /// `true` when active in `Mimic` mode with a valid `mimic_state_id`.
+    pub mimic_active: bool
+    /// Mimic `BlockState` ID.
+    pub mimic_state_id: u32
+    /// Relative block coords (only populated when `mimic_active`).
+    pub blocks: Vec<Pos3>
+}
+
+/// Client-side 3D visual record for an active Projector hologram.
+pub struct ClientProjectorVis {
+    /// Projector position.
+    pub pos: DimPos
+    /// Revision.
+    pub rev: u32
+    /// Active flag.
+    pub projecting: bool
+    /// Scale (`1..=100`).
+    pub scale_int: i32
+    /// Vertical offset (`0..=500`).
+    pub offset_int: i32
+    /// Angle (`0..=359`).
+    pub angle_int: i32
+    /// Auto-rotate.
+    pub auto_rotate: bool
+    /// Scanline shimmer.
+    pub scanline: bool
+    /// Grayscale.
+    pub grayscale: bool
+    /// Shape card snapshot.
+    pub card: ShapeCardData
+    /// Compact preview voxels `(rx, ry, rz, rgba)` for scans/compositions (capped at 512).
+    pub voxels: Vec<(i16, i16, i16, u32)>
+}
+
+/// Client-side 3D visual record for a Mover holding a vehicle.
+pub struct ClientMoverVis {
+    /// Mover position.
+    pub pos: DimPos
+    /// Station name.
+    pub name: str
+    /// Vehicle offset.
+    pub offset: Pos3
+    /// Whether moving.
+    pub moving: bool
+    /// Next-hop destination.
+    pub dest: Pos3
+    /// Server start tick.
+    pub start_tick: u64
+    /// Hop duration ticks.
+    pub duration_ticks: u64
+    /// Progress `0.0..=1.0` at last sync (plus client tick interpolation).
+    pub sync_progress: f32
+    /// Client tick when snapshot arrived.
+    pub recv_client_tick: u64
+    /// Vehicle display name.
+    pub vehicle_name: str
+    /// Final destination name.
+    pub dest_name: str
+    /// Compact vehicle blocks `(rx, ry, rz, rgba, panel_kind)` where `panel_kind`: `0`=normal, `1..=4`=control page, `5`=status.
+    pub blocks: Vec<(u8, u8, u8, u32, u8)>
+    /// Station list for control panel text (up to 16).
+    pub stations: Vec<str>
+}
+
+/// Reusable client-side 3D rendering scratch buffers.
+pub struct RenderScratch {
+    /// 24-byte `RibbonVertex` buffer for `Gpu.vfx_draw`.
+    pub verts: Vec<u8>
+    /// Triangle indices for `verts`.
+    pub idxs: Vec<u32>
+    /// Wireframe line segments for `Gpu.line_draw`.
+    pub lines: Vec<marrow.BeamSegment>
+    /// World text commands for `Gpu.world_text_draw`.
+    pub texts: Vec<marrow.WorldTextCmd>
+    /// UTF-8 pool for `texts`.
+    pub text_pool: Vec<u8>
+}
+
+/// Creates empty `RenderScratch`.
+pub fn RenderScratch.new() -> RenderScratch {
+    RenderScratch {
+        verts: Vec.new<u8>(),
+        idxs: Vec.new<u32>(),
+        lines: Vec.new<marrow.BeamSegment>(),
+        texts: Vec.new<marrow.WorldTextCmd>(),
+        text_pool: Vec.new<u8>(),
+    }
+}
+
+/// Session-only client state (never persisted to disk; cleared on `on_world_load` and `on_shutdown`).
+pub struct ClientState {
+    /// Local copy of config.
+    pub cfg: RftbConfig
+    /// Draft config while editing `SCREEN_CONFIG`.
+    pub cfg_draft: RftbConfig
+    /// Active tab in `SCREEN_CONFIG` (`0..=4`).
+    pub cfg_tab: u8
+    /// Monotonic client tick.
+    pub tick: u64
+    /// Currently open `SCREEN_*` ID (`0` when closed).
+    pub screen_id: u16
+    /// Deferred screen open (e.g. from `/rftoolsbuilder config` after `ChatScreen` closes).
+    pub pending_open_screen: u16
+    /// Countdown ticks before opening `pending_open_screen`.
+    pub pending_open_delay: u8
+    /// Whether `screen_id` was opened on this/previous tick (guards host-close race).
+    pub open_grace_ticks: u8
+    /// Whether any text box was focused on the last rendered frame (for two-step Escape).
+    pub text_focused: bool
+    /// Backing machine position of the open screen.
+    pub screen_pos: DimPos
+    /// Backing player inventory slot of the open item screen.
+    pub screen_slot: u16
+    /// `true` when `SCREEN_SHAPE_CARD` was opened from a Builder.
+    pub card_from_builder: bool
+    /// Carried cursor stack snapshot.
+    pub cursor: SlotSnap
+    /// Synced machine slots (up to 10 real slots).
+    pub slots: Vec<SlotSnap>
+    /// Synced Builder snapshot.
+    pub b_energy: i64
+    /// Synced Builder max energy.
+    pub b_max_energy: i64
+    /// Synced Builder infusion.
+    pub b_infuse: i32
+    /// Synced Builder redstone mode.
+    pub b_rs: RedstoneMode
+    /// Synced Builder mode.
+    pub b_mode: BuilderMode
+    /// Synced Builder anchor.
+    pub b_anchor: AnchorMode
+    /// Synced Builder rotate.
+    pub b_rotate: RotateMode
+    /// Synced Builder flags bitmask (`0=silent,1=support,2=entity,3=loop,4=wait,5=hilight`).
+    pub b_flags: u8
+    /// Synced Builder progress done.
+    pub b_done: u64
+    /// Synced Builder progress total.
+    pub b_total: u64
+    /// Synced Builder running flag.
+    pub b_running: bool
+    /// Synced Builder error/status string.
+    pub b_error: str
+    /// Synced ShapeCardData being edited (or previewed in Scanner/Composer/Projector).
+    pub card_data: ShapeCardData
+    /// Synced card item hash being edited.
+    pub card_hash: u64
+    /// Synced Chamber Controller / Details metadata.
+    pub ch_channel: i32
+    /// Synced Chamber valid flag.
+    pub ch_valid: bool
+    /// Synced Chamber dimension.
+    pub ch_dim: i32
+    /// Synced Chamber min corner.
+    pub ch_min: Pos3
+    /// Synced Chamber max corner.
+    pub ch_max: Pos3
+    /// Synced Chamber detail rows.
+    pub ch_rows: Vec<ChamberDetailRow>
+    /// Synced Shield snapshot fields.
+    pub sh_tier: u8
+    /// Synced Shield render mode.
+    pub sh_render: ShieldRenderMode
+    /// Synced Shield texture.
+    pub sh_tex: ShieldTex
+    /// Synced Shield damage mode.
+    pub sh_dmg: DamageMode
+    /// Synced Shield block light.
+    pub sh_light: bool
+    /// Synced Shield RGB color.
+    pub sh_color: u32
+    /// Synced Shield composed flag.
+    pub sh_composed: bool
+    /// Synced Shield active flag.
+    pub sh_active: bool
+    /// Synced Shield block count.
+    pub sh_block_count: u32
+    /// Synced Shield max block count.
+    pub sh_max_blocks: u32
+    /// Synced Shield RF/t.
+    pub sh_rf_tick: i64
+    /// Synced Shield filters.
+    pub sh_filters: Vec<ShieldFilter>
+    /// Selected filter index in `GuiShield` (`-1` when none).
+    pub sh_sel_filter: i32
+    /// Draft filter kind for `Add`.
+    pub sh_new_kind: ShieldFilterKind
+    /// Draft filter action mask for `Add`.
+    pub sh_new_action: u8
+    /// Draft player name for `Add`.
+    pub sh_new_player: str
+    /// Draft hex color text in `GuiShield`.
+    pub sh_color_text: str
+    /// Synced Scanner fields.
+    pub sc_scan_id: i32
+    /// Synced Scanner dim.
+    pub sc_dim: Pos3
+    /// Synced Scanner offset.
+    pub sc_offset: Pos3
+    /// Synced Scanner progress (`-1` idle, `0..=100`).
+    pub sc_progress: i32
+    /// Synced Composer ghost hashes.
+    pub cp_ghosts: [u64; 9]
+    /// Synced Composer modifiers.
+    pub cp_mods: [ShapeModifier; 9]
+    /// Synced Projector fields.
+    pub pr_scale: i32
+    /// Synced Projector offset.
+    pub pr_offset: i32
+    /// Synced Projector angle.
+    pub pr_angle: i32
+    /// Synced Projector flags (`0=auto,1=scan,2=sound,3=gray,4=models,5=projecting`).
+    pub pr_flags: u8
+    /// Synced Projector per-side RS ops.
+    pub pr_ops: [ProjectorSideOp; 4]
+    /// Active tab in `GuiProjector` (`0`=Main, `1`=Redstone Ops).
+    pub pr_tab: u8
+    /// Synced Mover / VehicleBuilder text field.
+    pub mv_name: str
+    /// Synced Mover connection count.
+    pub mv_conns: u8
+    /// Synced Mover offset.
+    pub mv_offset: Pos3
+    /// Synced Mover moving flag.
+    pub mv_moving: bool
+    /// Synced Mover Controller nodes.
+    pub mv_nodes: Vec<MoverNodeRow>
+    /// Selected node index in `GuiMoverController`.
+    pub mv_sel_node: i32
+    /// Selected vehicle name in `GuiMoverController`.
+    pub mv_sel_vehicle: str
+    /// `true` when `SCREEN_VEHICLE_MODULE` is a control module (else status-only).
+    pub mv_mod_is_control: bool
+    /// Synced FilterData.
+    pub fl_data: FilterData
+    /// Generic list scroll offset.
+    pub scroll_y: f32
+    /// Interactive preview orbit yaw (degrees).
+    pub prev_yaw: f32
+    /// Interactive preview orbit pitch (degrees).
+    pub prev_pitch: f32
+    /// Interactive preview zoom (`0.4..=3.0`).
+    pub prev_zoom: f32
+    /// Previous mouse button mask (for drag-orbit & click edges).
+    pub prev_mouse_btns: u32
+    /// Previous mouse X.
+    pub prev_mx: f32
+    /// Previous mouse Y.
+    pub prev_my: f32
+    /// Whether the user is dragging inside the preview well.
+    pub prev_dragging: bool
+    /// Compact preview voxels for the currently open GUI (`(rx, ry, rz, rgba)`).
+    pub gui_voxels: Vec<(i16, i16, i16, u32)>
+    /// Client 3D visuals: Builders.
+    pub vis_builders: Map<DimPos, ClientBuilderVis>
+    /// Client 3D visuals: Shield mimics.
+    pub vis_shields: Map<DimPos, ClientShieldVis>
+    /// Currently applied `Gpu.set_block_mimic` positions (for clean diff/clear).
+    pub applied_mimics: Map<DimPos, u32>
+    /// `true` when `applied_mimics` needs to be reconciled against `vis_shields`.
+    pub mimics_dirty: bool
+    /// Client 3D visuals: Projectors.
+    pub vis_projectors: Map<DimPos, ClientProjectorVis>
+    /// Client 3D visuals: Movers.
+    pub vis_movers: Map<DimPos, ClientMoverVis>
+    /// Reusable 3D render scratch.
+    pub scratch: RenderScratch
+}
+
+/// Creates a fresh `ClientState`.
+pub fn ClientState.new() -> ClientState {
+    ClientState {
+        cfg: RftbConfig.default(),
+        cfg_draft: RftbConfig.default(),
+        cfg_tab: 0u8,
+        tick: 0u64,
+        screen_id: SCREEN_NONE,
+        pending_open_screen: SCREEN_NONE,
+        pending_open_delay: 0u8,
+        open_grace_ticks: 0u8,
+        text_focused: false,
+        screen_pos: dpos(0i32, 0i32, 0i32, 0i32),
+        screen_slot: 0u16,
+        card_from_builder: false,
+        cursor: SlotSnap.empty(),
+        slots: Vec.new<SlotSnap>(),
+        b_energy: 0i64,
+        b_max_energy: 1_000_000i64,
+        b_infuse: 0i32,
+        b_rs: .On,
+        b_mode: .Copy,
+        b_anchor: .Sw,
+        b_rotate: .Rot0,
+        b_flags: 0u8,
+        b_done: 0u64,
+        b_total: 0u64,
+        b_running: false,
+        b_error: "",
+        card_data: ShapeCardData.default(),
+        card_hash: 0u64,
+        ch_channel: -1i32,
+        ch_valid: false,
+        ch_dim: 0i32,
+        ch_min: pos3(0i32, 0i32, 0i32),
+        ch_max: pos3(0i32, 0i32, 0i32),
+        ch_rows: Vec.new<ChamberDetailRow>(),
+        sh_tier: 1u8,
+        sh_render: .Shield,
+        sh_tex: .Shield,
+        sh_dmg: .Generic,
+        sh_light: false,
+        sh_color: DEFAULT_SHIELD_COLOR,
+        sh_composed: false,
+        sh_active: false,
+        sh_block_count: 0u32,
+        sh_max_blocks: 256u32,
+        sh_rf_tick: 0i64,
+        sh_filters: Vec.new<ShieldFilter>(),
+        sh_sel_filter: -1i32,
+        sh_new_kind: .Hostile,
+        sh_new_action: SHIELD_ACT_SOLID,
+        sh_new_player: "",
+        sh_color_text: "96FFC8",
+        sc_scan_id: 0i32,
+        sc_dim: pos3(5i32, 5i32, 5i32),
+        sc_offset: pos3(0i32, 3i32, 0i32),
+        sc_progress: -1i32,
+        cp_ghosts: [0u64; 9],
+        cp_mods: [ShapeModifier.default(); 9],
+        pr_scale: 20i32,
+        pr_offset: 50i32,
+        pr_angle: 0i32,
+        pr_flags: 0u8,
+        pr_ops: [ProjectorSideOp.default(); 4],
+        pr_tab: 0u8,
+        mv_name: "",
+        mv_conns: 0u8,
+        mv_offset: pos3(0i32, 1i32, 0i32),
+        mv_moving: false,
+        mv_nodes: Vec.new<MoverNodeRow>(),
+        mv_sel_node: -1i32,
+        mv_sel_vehicle: "",
+        mv_mod_is_control: false,
+        fl_data: FilterData.default(),
+        scroll_y: 0.0f32,
+        prev_yaw: 35.0f32,
+        prev_pitch: 28.0f32,
+        prev_zoom: 1.0f32,
+        prev_mouse_btns: 0u32,
+        prev_mx: 0.0f32,
+        prev_my: 0.0f32,
+        prev_dragging: false,
+        gui_voxels: Vec.new<(i16, i16, i16, u32)>(),
+        vis_builders: Map.new<DimPos, ClientBuilderVis>(),
+        vis_shields: Map.new<DimPos, ClientShieldVis>(),
+        applied_mimics: Map.new<DimPos, u32>(),
+        mimics_dirty: false,
+        vis_projectors: Map.new<DimPos, ClientProjectorVis>(),
+        vis_movers: Map.new<DimPos, ClientMoverVis>(),
+        scratch: RenderScratch.new(),
+    }
+}
+
+/// Clears all transient UI and world-visual state (prevents ghost screens across reloads).
+pub fn ClientState.reset_session(mut c: ClientState) {
+    c.screen_id = SCREEN_NONE
+    c.pending_open_screen = SCREEN_NONE
+    c.pending_open_delay = 0u8
+    c.open_grace_ticks = 0u8
+    c.text_focused = false
+    c.cursor = SlotSnap.empty()
+    c.slots.clear()
+    c.ch_rows.clear()
+    c.sh_filters.clear()
+    c.mv_nodes.clear()
+    c.gui_voxels.clear()
+    c.prev_dragging = false
+    c.scroll_y = 0.0f32
+    c.vis_builders = Map.new<DimPos, ClientBuilderVis>()
+    c.vis_shields = Map.new<DimPos, ClientShieldVis>()
+    c.applied_mimics = Map.new<DimPos, u32>()
+    c.mimics_dirty = true
+    c.vis_projectors = Map.new<DimPos, ClientProjectorVis>()
+    c.vis_movers = Map.new<DimPos, ClientMoverVis>()
+}
+
+/// Bounded read-through cache for block-state names, IDs, base hashes, and item registry names.
+pub struct BlockCatalog {
+    /// `state_id -> full canonical state string`.
+    pub state_names: Map<u32, str>
+    /// `state_id -> base block xxh64("ns:path", 0)`.
+    pub state_base_hash: Map<u32, u64>
+    /// `state_name -> state_id`.
+    pub name_to_id: Map<str, u32>
+    /// `item_hash -> "ns:path"` (lazily seeded from `Data.registry_ids`).
+    pub item_names: Map<u64, str>
+    /// `true` once `item_names` has been seeded.
+    pub items_seeded: bool
+    /// `state_id -> representative `0xRRGGBBAA` color`.
+    pub state_colors: Map<u32, u32>
+}
+
+/// Creates an empty `BlockCatalog`.
+pub fn BlockCatalog.new() -> BlockCatalog {
+    BlockCatalog {
+        state_names: Map.new<u32, str>(),
+        state_base_hash: Map.new<u32, u64>(),
+        name_to_id: Map.new<str, u32>(),
+        item_names: Map.new<u64, str>(),
+        items_seeded: false,
+        state_colors: Map.new<u32, u32>(),
+    }
+}
+
+/// Clears all cached block/item lookups.
+pub fn BlockCatalog.clear(mut c: BlockCatalog) {
+    c.state_names = Map.new<u32, str>()
+    c.state_base_hash = Map.new<u32, u64>()
+    c.name_to_id = Map.new<str, u32>()
+    c.item_names = Map.new<u64, str>()
+    c.items_seeded = false
+    c.state_colors = Map.new<u32, u32>()
+}
+
+/// Root heap-allocated mod state (stored in `std.Box<LiveState>` via `marrow.StateLease`).
+pub struct LiveState {
+    /// Client-only session state.
+    pub client: ClientState
+    /// Server-only authoritative state.
+    pub server: ServerState
+    /// Read-through block/item registry cache.
+    pub catalog: BlockCatalog
+}
+
+/// Allocates a fresh boxed `LiveState`.
+pub fn new_live_state_box() -> std.Box<LiveState> {
+    std.Box.new<LiveState>(LiveState {
+        client: ClientState.new(),
+        server: ServerState.new(),
+        catalog: BlockCatalog.new(),
+    })
+}

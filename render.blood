@@ -1,0 +1,414 @@
+namespace rftoolsbuilder
+
+// Client-side 3D world rendering (`on_world_render_instanced`):
+// 1. Dirty-tracked `Gpu.set_block_mimic` for Shield Projector `MIMIC` mode.
+// 2. Builder `hilight_mode` wireframe box + active scan voxel (`Gpu.line_draw`)
+//    and floating progress HUD (`Gpu.world_text_draw`, `showProgressHud`).
+// 3. Projector rotating, scaled 3D holographic voxel projection (`Gpu.vfx_draw`,
+//    grayscale + scanline shimmer; full `BlockStateModel` mode awaits GAP-BG2-03).
+// 4. Mover parked and smoothly-interpolated moving vehicle 3D rendering
+//    (`Gpu.vfx_draw` + `Gpu.world_text_draw` for `mover_control` / `mover_status`;
+//    full baked `BlockStateModel` rendering awaits GAP-BG2-03).
+
+/// Maximum quads per `Gpu.vfx_draw` call (`400 * 96 = 38,400 B` verts + `9,600 B` indices).
+priv const MAX_QUADS_PER_DRAW: u64 = 400u64
+/// Maximum wireframe line segments per frame.
+priv const MAX_LINES_PER_FRAME: u64 = 4096u64
+/// Degrees-to-radians constant.
+pub const DEG2RAD: f64 = 0.017453292519943295f64
+
+/// Converts canonical `0xRRGGBBAA` to little-endian `0xAABBGGRR` for `RGBA8_UNORM` GPU buffers.
+@budget(max_heap_allocs: 0)
+pub fn rgba_to_abgr(rgba: u32) -> u32 {
+    marrow.pack_rgba_le(rgba)
+}
+
+/// Shades the RGB channels of `0xRRGGBBAA` by `shade` (`0..=255`) and sets `alpha` (`0..=255`).
+@budget(max_heap_allocs: 0)
+pub fn shade_rgba(rgba: u32, shade: u32, alpha: u32) -> u32 {
+    let r: u32 = (((rgba >> 24u32) & 0xFFu32) * shade) / 255u32
+    let g: u32 = (((rgba >> 16u32) & 0xFFu32) * shade) / 255u32
+    let b: u32 = (((rgba >> 8u32) & 0xFFu32) * shade) / 255u32
+    let a: u32 = if alpha > 255u32 { 255u32 } else { alpha }
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+/// Converts `0xRRGGBBAA` to luminance grayscale (preserving alpha).
+@budget(max_heap_allocs: 0)
+pub fn gray_rgba(rgba: u32) -> u32 {
+    let r: u32 = (rgba >> 24u32) & 0xFFu32
+    let g: u32 = (rgba >> 16u32) & 0xFFu32
+    let b: u32 = (rgba >> 8u32) & 0xFFu32
+    let a: u32 = rgba & 0xFFu32
+    let l: u32 = (r * 77u32 + g * 150u32 + b * 29u32) >> 8u32
+    (l << 24u32) | (l << 16u32) | (l << 8u32) | a
+}
+
+priv fn push_vfx_vert(mut out: Vec<u8>, x: f32, y: f32, z: f32, abgr: u32) {
+    let base: u64 = out.len()
+    let k: u64 = 0u64
+    while k < 24u64 { out.push(0u8); k += 1u64 }
+    wire.put_u32_le(mut out, base, x.to_bits())
+    wire.put_u32_le(mut out, base + 4u64, y.to_bits())
+    wire.put_u32_le(mut out, base + 8u64, z.to_bits())
+    wire.put_u32_le(mut out, base + 12u64, 0u32)
+    wire.put_u32_le(mut out, base + 16u64, 0u32)
+    wire.put_u32_le(mut out, base + 20u64, abgr)
+}
+
+priv fn push_quad(
+    mut verts: Vec<u8>,
+    mut idxs: Vec<u32>,
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+    x2: f32, y2: f32, z2: f32,
+    x3: f32, y3: f32, z3: f32,
+    rgba: u32,
+) {
+    let bv: u32 = (verts.len() / 24u64).to_u32()
+    let c: u32 = rgba_to_abgr(rgba)
+    push_vfx_vert(mut verts, x0, y0, z0, c)
+    push_vfx_vert(mut verts, x1, y1, z1, c)
+    push_vfx_vert(mut verts, x2, y2, z2, c)
+    push_vfx_vert(mut verts, x3, y3, z3, c)
+    idxs.push(bv); idxs.push(bv + 1u32); idxs.push(bv + 2u32)
+    idxs.push(bv); idxs.push(bv + 2u32); idxs.push(bv + 3u32)
+}
+
+priv fn flush_vfx(mut verts: Vec<u8>, mut idxs: Vec<u32>, force: bool) needs { marrow.Gpu } {
+    let q: u64 = verts.len() / 96u64
+    if q == 0u64 { return }
+    if force || q >= MAX_QUADS_PER_DRAW {
+        let _ = marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, 0u32, verts.view_of(), idxs.view_of())
+        verts.clear()
+        idxs.clear()
+    }
+}
+
+/// Emits a Y-rotated, face-shaded box centered at `(cx, cy, cz)` in camera-relative coords with half-extent `h`.
+priv fn emit_rot_cube(
+    mut verts: Vec<u8>,
+    mut idxs: Vec<u32>,
+    cx: f32, cy: f32, cz: f32,
+    h: f32,
+    cos_y: f32, sin_y: f32,
+    base_rgba: u32,
+    alpha: u32,
+) needs { marrow.Gpu } {
+    if (verts.len() / 96u64) + 6u64 > MAX_QUADS_PER_DRAW {
+        flush_vfx(mut verts, mut idxs, true)
+    }
+    let rx: f32 = h * cos_y
+    let rz: f32 = -h * sin_y
+    let fx: f32 = h * sin_y
+    let fz: f32 = h * cos_y
+    // 4 horizontal corners: 0=(-,-), 1=(+,-), 2=(+,+), 3=(-,+)
+    let x0: f32 = cx - rx - fx; let z0: f32 = cz - rz - fz
+    let x1: f32 = cx + rx - fx; let z1: f32 = cz + rz - fz
+    let x2: f32 = cx + rx + fx; let z2: f32 = cz + rz + fz
+    let x3: f32 = cx - rx + fx; let z3: f32 = cz - rz + fz
+    let y0: f32 = cy - h
+    let y1: f32 = cy + h
+
+    let c_dn: u32 = shade_rgba(base_rgba, 130u32, alpha)
+    let c_up: u32 = shade_rgba(base_rgba, 255u32, alpha)
+    let c_ns: u32 = shade_rgba(base_rgba, 205u32, alpha)
+    let c_ew: u32 = shade_rgba(base_rgba, 165u32, alpha)
+
+    // Emit only camera-facing faces (camera is at (0,0,0) in rel coords) so
+    // depthWrite=false alpha quads never draw far interior faces over near faces.
+    // Local +X normal = (cos_y, 0, -sin_y), local +Z normal = (sin_y, 0, cos_y).
+    if y0 > 0.0f32 {
+        push_quad(mut verts, mut idxs, x0, y0, z0, x1, y0, z1, x2, y0, z2, x3, y0, z3, c_dn)
+    }
+    if y1 < 0.0f32 {
+        push_quad(mut verts, mut idxs, x3, y1, z3, x2, y1, z2, x1, y1, z1, x0, y1, z0, c_up)
+    }
+    // NORTH (-Z): normal = (-sin_y, 0, -cos_y), face center = (cx - fx, cz - fz)
+    if (cx - fx) * sin_y + (cz - fz) * cos_y > 0.0f32 {
+        push_quad(mut verts, mut idxs, x1, y0, z1, x0, y0, z0, x0, y1, z0, x1, y1, z1, c_ns)
+    }
+    // SOUTH (+Z): normal = (sin_y, 0, cos_y), face center = (cx + fx, cz + fz)
+    if (cx + fx) * sin_y + (cz + fz) * cos_y < 0.0f32 {
+        push_quad(mut verts, mut idxs, x3, y0, z3, x2, y0, z2, x2, y1, z2, x3, y1, z3, c_ns)
+    }
+    // WEST (-X): normal = (-cos_y, 0, sin_y), face center = (cx - rx, cz - rz)
+    if (cx - rx) * cos_y - (cz - rz) * sin_y > 0.0f32 {
+        push_quad(mut verts, mut idxs, x0, y0, z0, x3, y0, z3, x3, y1, z3, x0, y1, z0, c_ew)
+    }
+    // EAST (+X): normal = (cos_y, 0, -sin_y), face center = (cx + rx, cz + rz)
+    if (cx + rx) * cos_y - (cz + rz) * sin_y < 0.0f32 {
+        push_quad(mut verts, mut idxs, x2, y0, z2, x1, y0, z1, x1, y1, z1, x2, y1, z2, c_ew)
+    }
+}
+
+priv fn push_seg(
+    mut out: Vec<marrow.BeamSegment>,
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+    rgba: u32,
+    width_px: f32,
+    flags: u16,
+) {
+    if out.len() >= MAX_LINES_PER_FRAME { return }
+    let c: u32 = rgba_to_abgr(rgba)
+    out.push(marrow.BeamSegment {
+        rel_start: [x0, y0, z0],
+        width: width_px,
+        rel_end: [x1, y1, z1],
+        glow_or_dash: 0.0f32,
+        rgba_start: c,
+        rgba_end: c,
+        uv_flags: [flags, 0u16, 0u16, 0u16],
+    })
+}
+
+priv fn emit_wire_box(
+    mut out: Vec<marrow.BeamSegment>,
+    cam: marrow.CameraPose,
+    mn: Pos3,
+    mx: Pos3,
+    pad: f64,
+    rgba: u32,
+    width_px: f32,
+    no_depth: bool,
+) {
+    let x0: f32 = (mn.x.to_f64() - pad - cam.x).to_f32()
+    let y0: f32 = (mn.y.to_f64() - pad - cam.y).to_f32()
+    let z0: f32 = (mn.z.to_f64() - pad - cam.z).to_f32()
+    let x1: f32 = ((mx.x + 1i32).to_f64() + pad - cam.x).to_f32()
+    let y1: f32 = ((mx.y + 1i32).to_f64() + pad - cam.y).to_f32()
+    let z1: f32 = ((mx.z + 1i32).to_f64() + pad - cam.z).to_f32()
+    let fl: u16 = marrow.BEAM_PIXEL_WIDTH | (if no_depth { marrow.BEAM_NO_DEPTH } else { 0u16 })
+    // Bottom
+    push_seg(mut out, x0, y0, z0, x1, y0, z0, rgba, width_px, fl)
+    push_seg(mut out, x1, y0, z0, x1, y0, z1, rgba, width_px, fl)
+    push_seg(mut out, x1, y0, z1, x0, y0, z1, rgba, width_px, fl)
+    push_seg(mut out, x0, y0, z1, x0, y0, z0, rgba, width_px, fl)
+    // Top
+    push_seg(mut out, x0, y1, z0, x1, y1, z0, rgba, width_px, fl)
+    push_seg(mut out, x1, y1, z0, x1, y1, z1, rgba, width_px, fl)
+    push_seg(mut out, x1, y1, z1, x0, y1, z1, rgba, width_px, fl)
+    push_seg(mut out, x0, y1, z1, x0, y1, z0, rgba, width_px, fl)
+    // Verticals
+    push_seg(mut out, x0, y0, z0, x0, y1, z0, rgba, width_px, fl)
+    push_seg(mut out, x1, y0, z0, x1, y1, z0, rgba, width_px, fl)
+    push_seg(mut out, x1, y0, z1, x1, y1, z1, rgba, width_px, fl)
+    push_seg(mut out, x0, y0, z1, x0, y1, z1, rgba, width_px, fl)
+}
+
+priv fn push_billboard_text(
+    mut cmds: Vec<marrow.WorldTextCmd>,
+    mut pool: Vec<u8>,
+    x: f64, y: f64, z: f64,
+    scale: f32,
+    rgba: u32,
+    bg_rgba: u32,
+    text: str,
+) {
+    if text.is_empty() || text.len() > 256u64 || cmds.len() >= 256u64 { return }
+    if pool.len() + text.len() > 65536u64 { return }
+    let off: u32 = pool.len().to_u32()
+    let i: u64 = 0u64
+    while i < text.len() { pool.push(text.byte(i)); i += 1u64 }
+    cmds.push(marrow.WorldTextCmd {
+        pos: [x, y, z],
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale,
+        rgba,
+        bg_rgba,
+        text_off: off,
+        text_len: text.len().to_u16(),
+        block_light: 15u8,
+        sky_light: 15u8,
+        flags: marrow.WORLD_TEXT_ALIGN_CENTER | marrow.WORLD_TEXT_FLAG_BILLBOARD
+            | marrow.WORLD_TEXT_FLAG_SHADOW | marrow.WORLD_TEXT_FLAG_FULLBRIGHT,
+        pad: 0u16,
+    })
+}
+
+/// Reconciles `Gpu.set_block_mimic` entries for all active `MIMIC`-mode Shield Projectors.
+priv fn sync_shield_mimics(mut cs: ClientState) needs { marrow.Gpu } {
+    if !cs.mimics_dirty { return }
+    cs.mimics_dirty = false
+    let want: Map<DimPos, u32> = Map.new<DimPos, u32>()
+    let sk: [DimPos] = cs.vis_shields.keys_view()
+    let i: u64 = 0u64
+    while i < sk.len() {
+        if cs.vis_shields.get_view(sk[i]) is .Some(sv) {
+            if sv.mimic_active && sv.mimic_state_id != 0u32 {
+                let j: u64 = 0u64
+                while j < sv.blocks.len() && want.len() < 16384u64 {
+                    let bp: Pos3 = sv.blocks[j]
+                    want.insert(dpos(sv.pos.dim, bp.x, bp.y, bp.z), sv.mimic_state_id)
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if want.is_empty() && cs.applied_mimics.is_empty() {
+        let _ = marrow.Gpu.clear_block_mimics()
+        return
+    }
+    // Remove stale mimics.
+    let ok: [DimPos] = cs.applied_mimics.keys_view()
+    i = 0u64
+    while i < ok.len() {
+        let dp: DimPos = ok[i]
+        if !want.contains(dp) {
+            let _ = marrow.Gpu.set_block_mimic(dp.dim, dp.x, dp.y, dp.z, 0u32)
+        }
+        i += 1u64
+    }
+    // Apply new/changed mimics.
+    let wk: [DimPos] = want.keys_view()
+    i = 0u64
+    while i < wk.len() {
+        let dp: DimPos = wk[i]
+        let sid: u32 = want.lookup(dp) ?? 0u32
+        let prev: u32 = cs.applied_mimics.lookup(dp) ?? 0u32
+        if sid != prev {
+            let _ = marrow.Gpu.set_block_mimic(dp.dim, dp.x, dp.y, dp.z, sid)
+        }
+        i += 1u64
+    }
+    cs.applied_mimics = move want
+}
+
+/// Renders all RFTools Builder 3D world overlays for the current frame.
+pub fn render_world_3d(mut cs: ClientState) needs { marrow.Gpu, marrow.WorldRead } {
+    sync_shield_mimics(mut cs)
+
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let pt: f32 = if std.f32.is_finite(cam.partial_tick) && cam.partial_tick >= 0.0f32 && cam.partial_tick <= 1.0f32 {
+        cam.partial_tick
+    } else { 0.0f32 }
+
+    cs.scratch.verts.clear()
+    cs.scratch.idxs.clear()
+    cs.scratch.lines.clear()
+    cs.scratch.texts.clear()
+    cs.scratch.text_pool.clear()
+
+    // 1. Builders: hilight wireframe + floating HUD.
+    let bk: [DimPos] = cs.vis_builders.keys_view()
+    let i: u64 = 0u64
+    while i < bk.len() {
+        if cs.vis_builders.get_view(bk[i]) is .Some(bv) {
+            if bv.pos.dim == dim {
+                let dx: f64 = bv.pos.x.to_f64() + 0.5f64 - cam.x
+                let dy: f64 = bv.pos.y.to_f64() + 0.5f64 - cam.y
+                let dz: f64 = bv.pos.z.to_f64() + 0.5f64 - cam.z
+                let d2: f64 = dx * dx + dy * dy + dz * dz
+                if bv.hilight && bv.box_valid && d2 < 16384.0f64 {
+                    emit_wire_box(mut cs.scratch.lines, cam, bv.min_box, bv.max_box, 0.02f64, 0x33D6_FFFFu32, 2.0f32, true)
+                    if bv.has_scan {
+                        emit_wire_box(mut cs.scratch.lines, cam, bv.scan, bv.scan, 0.05f64, 0xFFCC_33FFu32, 2.5f32, true)
+                    }
+                }
+                if cs.cfg.show_progress_hud && d2 < 256.0f64 && (!bv.line1.is_empty() || !bv.line2.is_empty()) {
+                    let hx: f64 = bv.pos.x.to_f64() + 0.5f64
+                    let hz: f64 = bv.pos.z.to_f64() + 0.5f64
+                    let above_sid: u32 = marrow.WorldRead.get_block(dim, bv.pos.x, bv.pos.y + 1i32, bv.pos.z)
+                    let hy: f64 = bv.pos.y.to_f64() + (if is_air_state(above_sid) { 1.45f64 } else { 2.35f64 })
+                    if !bv.line1.is_empty() {
+                        push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, hx, hy + 0.18f64, hz, 0.015f32, 0xFFFF_FFFFu32, 0x100A_12B8u32, bv.line1)
+                    }
+                    if !bv.line2.is_empty() {
+                        push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, hx, hy, hz, 0.014f32, 0x96FF_C8FFu32, 0x100A_12B8u32, bv.line2)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 2. Projectors: rotating scaled 3D holographic voxel projection.
+    let pk: [DimPos] = cs.vis_projectors.keys_view()
+    i = 0u64
+    while i < pk.len() {
+        if cs.vis_projectors.get_view(pk[i]) is .Some(pv) {
+            if pv.pos.dim == dim && pv.projecting && !pv.voxels.is_empty() {
+                let ox: f64 = pv.pos.x.to_f64() + 0.5f64 - cam.x
+                let oy: f64 = pv.pos.y.to_f64() + 1.2f64 + (pv.offset_int.to_f64() * 0.01f64) - cam.y
+                let oz: f64 = pv.pos.z.to_f64() + 0.5f64 - cam.z
+                if ox * ox + oy * oy + oz * oz < 4096.0f64 {
+                    let sc: f32 = (pv.scale_int.to_f32()) * 0.01f32
+                    let half: f32 = sc * 0.48f32
+                    let ang_deg: f64 = pv.angle_int.to_f64() + (if pv.auto_rotate { (cs.tick.to_f64() + pt.to_f64()) * 2.0f64 } else { 0.0f64 })
+                    let rad: f64 = ang_deg * DEG2RAD
+                    let cy: f32 = std.f64.cos(rad).to_f32()
+                    let sy: f32 = std.f64.sin(rad).to_f32()
+                    let scan_band: i32 = ((cs.tick / 3u64) % 12u64).to_i32() - 6i32
+                    let j: u64 = 0u64
+                    while j < pv.voxels.len() {
+                        let (vx, vy, vz, col0) = pv.voxels[j]
+                        j += 1u64
+                        let lx: f32 = vx.to_f32() * sc
+                        let ly: f32 = vy.to_f32() * sc
+                        let lz: f32 = vz.to_f32() * sc
+                        let wx: f32 = ox.to_f32() + lx * cy + lz * sy
+                        let wy: f32 = oy.to_f32() + ly
+                        let wz: f32 = oz.to_f32() - lx * sy + lz * cy
+                        let col: u32 = if pv.grayscale { gray_rgba(col0) } else { col0 }
+                        let alpha: u32 = if pv.scanline && vy.to_i32() == scan_band { 245u32 } else { 195u32 }
+                        emit_rot_cube(mut cs.scratch.verts, mut cs.scratch.idxs, wx, wy, wz, half, cy, sy, col, alpha)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 3. Movers: parked and smoothly-interpolated moving vehicles + control/status labels.
+    let mk: [DimPos] = cs.vis_movers.keys_view()
+    i = 0u64
+    while i < mk.len() {
+        if cs.vis_movers.get_view(mk[i]) is .Some(mv) {
+            if mv.pos.dim == dim && !mv.blocks.is_empty() {
+                let t: f64 = if mv.moving && mv.duration_ticks > 0u64 {
+                    let dt: f64 = (if cs.tick >= mv.recv_client_tick { (cs.tick - mv.recv_client_tick).to_f64() } else { 0.0f64 }) + pt.to_f64()
+                    let raw_t: f64 = mv.sync_progress.to_f64() + dt / mv.duration_ticks.to_f64()
+                    if raw_t > 1.0f64 { 1.0f64 } else if raw_t < 0.0f64 { 0.0f64 } else { raw_t }
+                } else { 0.0f64 }
+                let bx: f64 = mv.pos.x.to_f64() + (if mv.moving { (mv.dest.x - mv.pos.x).to_f64() * t } else { 0.0f64 }) + mv.offset.x.to_f64()
+                let by: f64 = mv.pos.y.to_f64() + (if mv.moving { (mv.dest.y - mv.pos.y).to_f64() * t } else { 0.0f64 }) + mv.offset.y.to_f64()
+                let bz: f64 = mv.pos.z.to_f64() + (if mv.moving { (mv.dest.z - mv.pos.z).to_f64() * t } else { 0.0f64 }) + mv.offset.z.to_f64()
+                let dx: f64 = bx - cam.x; let dy: f64 = by - cam.y; let dz: f64 = bz - cam.z
+                if dx * dx + dy * dy + dz * dz < 16384.0f64 {
+                    let j: u64 = 0u64
+                    while j < mv.blocks.len() {
+                        let (rx, ry, rz, col, pkind) = mv.blocks[j]
+                        j += 1u64
+                        let wx: f64 = bx + rx.to_f64() + 0.5f64
+                        let wy: f64 = by + ry.to_f64() + 0.5f64
+                        let wz: f64 = bz + rz.to_f64() + 0.5f64
+                        emit_rot_cube(
+                            mut cs.scratch.verts, mut cs.scratch.idxs,
+                            (wx - cam.x).to_f32(), (wy - cam.y).to_f32(), (wz - cam.z).to_f32(),
+                            0.5f32, 1.0f32, 0.0f32, col, 250u32,
+                        )
+                        if pkind >= 1u8 && pkind <= 4u8 && dx * dx + dy * dy + dz * dz < 400.0f64 {
+                            let lbl: str = "Control P${pkind} (${mv.stations.len()} stops)"
+                            push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, wx, wy + 0.72f64, wz, 0.013f32, 0xFFFF_A0FFu32, 0x1010_18CCu32, lbl)
+                        } else if pkind == 5u8 && dx * dx + dy * dy + dz * dz < 400.0f64 {
+                            let lbl: str = if mv.moving { "-> ${mv.dest_name}" } else { "@ ${mv.name}" }
+                            push_billboard_text(mut cs.scratch.texts, mut cs.scratch.text_pool, wx, wy + 0.72f64, wz, 0.013f32, 0x96FF_C8FFu32, 0x1010_18CCu32, lbl)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    flush_vfx(mut cs.scratch.verts, mut cs.scratch.idxs, true)
+    if !cs.scratch.lines.is_empty() {
+        marrow.Gpu.line_draw(cs.scratch.lines.view_of(), false)
+    }
+    if !cs.scratch.texts.is_empty() {
+        let _ = marrow.Gpu.world_text_draw(cs.scratch.texts.view_of(), cs.scratch.text_pool.view_of())
+    }
+}

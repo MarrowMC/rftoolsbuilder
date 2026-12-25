@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "F": "#rftoolsbuilder:machine_frames",
+    "G": "#c:glass_blocks",
+    "x": "#c:dyes/blue"
+  },
+  "pattern": [
+    "xGx",
+    "GFG",
+    "xGx"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:space_chamber"
+  }
+}

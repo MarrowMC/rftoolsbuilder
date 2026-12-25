@@ -1,0 +1,9 @@
+{
+  "parent": "rftoolsbuilder:block/support_block",
+  "textures": {
+    "all": {
+      "force_translucent": true,
+      "sprite": "rftoolsbuilder:block/supportyellowblock"
+    }
+  }
+}

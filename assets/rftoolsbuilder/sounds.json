@@ -1,0 +1,9 @@
+{
+  "mover_loop": {
+    "category": "block",
+    "subtitle": "subtitles.rftoolsbuilder.mover_loop",
+    "sounds": [
+      "rftoolsbuilder:mover_loop"
+    ]
+  }
+}

@@ -1,0 +1,1691 @@
+namespace rftoolsbuilder
+
+// Fail-closed little-endian binary codecs for:
+// 1. Canonical unwrapped `MCP1` item components (preserving sibling keys).
+// 2. `RFTW` v1 world save blob (magic + version + payload + trailing xxh64 checksum).
+// 3. `C2S` and `S2C` network packets (strict length/count/range validation).
+
+/// World save blob key (`rftoolsbuilder:world_data_v1`).
+@budget(max_heap_allocs: 0)
+pub fn world_save_key() -> u64 {
+    id_hash("rftoolsbuilder:world_data_v1")
+}
+
+/// Client-to-server network channel hash.
+@budget(max_heap_allocs: 0)
+pub fn net_ch_c2s() -> u64 {
+    id_hash("rftoolsbuilder:c2s_v1")
+}
+
+/// Server-to-client network channel hash.
+@budget(max_heap_allocs: 0)
+pub fn net_ch_s2c() -> u64 {
+    id_hash("rftoolsbuilder:s2c_v1")
+}
+
+/// Maximum accepted world save blob size (`16 MiB`).
+pub const MAX_WORLD_SAVE_BYTES: u64 = 16_777_216u64
+/// Maximum single network packet buffer size (`60 KiB`, safely below `CMD_MAX_PAYLOAD_BYTES`).
+pub const NET_BUF_BYTES: u64 = 61_440u64
+/// Maximum `MCP1` payload stored inside a `SavedStack` (`256 KiB`).
+pub const MAX_STACK_MCP1_BYTES: u64 = 262_144u64
+/// Maximum string length in packets / machine names.
+pub const MAX_NAME_BYTES: u64 = 64u64
+/// Maximum RLE bytes in a single `ScanData` (`256 KiB`).
+pub const MAX_SCAN_RLE_BYTES: u64 = 262_144u64
+/// Maximum machines per map in a save blob.
+pub const MAX_SAVED_MACHINES: u32 = 16_384u32
+/// Maximum shield filters per projector.
+pub const MAX_SHIELD_FILTERS: u64 = 32u64
+/// Maximum composed shield blocks per projector.
+pub const MAX_SHIELD_BLOCKS: u64 = 65_536u64
+/// Maximum preview voxels shipped in a single GUI/Projector packet.
+pub const MAX_PKT_VOXELS: u64 = 512u64
+
+/// `RFTW` world save magic (`"RFTW"` LE).
+priv const MAGIC_WORLD: u32 = 0x5754_4652u32
+/// `RFTW` world save format version.
+priv const VER_WORLD: u32 = 1u32
+/// `RFTC` item-component magic.
+priv const MAGIC_COMP: u32 = 0x4354_4652u32
+
+// --- Exact two's-complement integer bit casts (never trap on negatives) ---
+
+/// Encodes signed `i16` as two's-complement `u16`.
+@budget(max_heap_allocs: 0)
+pub fn i16_bits(v: i16) -> u16 {
+    if v < 0i16 { (v.to_i32() + 65536i32).to_u16() } else { v.to_u16() }
+}
+
+/// Decodes two's-complement `u16` to `i16`.
+@budget(max_heap_allocs: 0)
+pub fn bits_i16(v: u16) -> i16 {
+    if v >= 0x8000u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+/// Encodes signed `i32` as two's-complement `u32`.
+@budget(max_heap_allocs: 0)
+pub fn i32_bits(v: i32) -> u32 {
+    if v < 0i32 { (v.to_i64() + 4_294_967_296i64).to_u32() } else { v.to_u32() }
+}
+
+/// Decodes two's-complement `u32` to `i32`.
+@budget(max_heap_allocs: 0)
+pub fn bits_i32(v: u32) -> i32 {
+    if v >= 0x8000_0000u32 { (v.to_i64() - 4_294_967_296i64).to_i32() } else { v.to_i32() }
+}
+
+/// Encodes signed `i64` as two's-complement `u64` (safe for `i64.MIN`).
+@budget(max_heap_allocs: 0)
+pub fn i64_bits(v: i64) -> u64 {
+    if v < 0i64 {
+        let off: i64 = (v + 1i64) + 0x7FFF_FFFF_FFFF_FFFFi64
+        off.to_u64() | 0x8000_0000_0000_0000u64
+    } else {
+        v.to_u64()
+    }
+}
+
+/// Decodes two's-complement `u64` to `i64` (safe for `0x8000_0000_0000_0000`).
+@budget(max_heap_allocs: 0)
+pub fn bits_i64(v: u64) -> i64 {
+    if (v & 0x8000_0000_0000_0000u64) != 0u64 {
+        let low: i64 = (v & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+        (low - 0x7FFF_FFFF_FFFF_FFFFi64) - 1i64
+    } else {
+        v.to_i64()
+    }
+}
+
+// --- Writer helpers ---
+
+/// Writes a `bool` as 1 byte.
+pub fn w_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1u8 } else { 0u8 }) }
+/// Writes a signed `i16` LE.
+pub fn w_i16(mut b: std.bytes.Bytes, v: i16) { b.push_u16_le(i16_bits(v)) }
+/// Writes a signed `i32` LE.
+pub fn w_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(i32_bits(v)) }
+/// Writes a signed `i64` LE.
+pub fn w_i64(mut b: std.bytes.Bytes, v: i64) { b.push_u64_le(i64_bits(v)) }
+/// Writes a `Pos3` (12 bytes).
+pub fn w_pos3(mut b: std.bytes.Bytes, p: Pos3) { w_i32(mut b, p.x); w_i32(mut b, p.y); w_i32(mut b, p.z) }
+/// Writes a `DimPos` (16 bytes).
+pub fn w_dpos(mut b: std.bytes.Bytes, p: DimPos) { w_i32(mut b, p.dim); w_i32(mut b, p.x); w_i32(mut b, p.y); w_i32(mut b, p.z) }
+
+/// Writes a length-prefixed (`u32` LE) byte slice.
+pub fn w_bytes(mut b: std.bytes.Bytes, s: [u8]) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_bytes(s)
+}
+
+/// Writes a length-prefixed (`u16` LE) UTF-8 string (truncated cleanly on UTF-8 boundary to `max_len`).
+pub fn w_str(mut b: std.bytes.Bytes, s: str, max_len: u64) {
+    let cap: u64 = if max_len > 65535u64 { 65535u64 } else { max_len }
+    if s.len() <= cap {
+        b.push_u16_le(s.len().to_u16())
+        b.push_str(s)
+    } else {
+        let cut: u64 = s.floor_char_boundary(cap)
+        let sub: str = s[0u64..cut].clone()
+        b.push_u16_le(sub.len().to_u16())
+        b.push_str(sub)
+    }
+}
+
+/// Writes a `SlotSnap` (16 bytes).
+pub fn w_snap(mut b: std.bytes.Bytes, s: SlotSnap) {
+    b.push_u64_le(s.item_hash)
+    b.push_u32_le(s.count)
+    b.push_u32_le(s.meta_id)
+}
+
+/// Writes a `SavedStack`.
+pub fn w_stack(mut b: std.bytes.Bytes, s: SavedStack) {
+    if s.is_empty() {
+        b.push_u64_le(0u64)
+        return
+    }
+    b.push_u64_le(s.item_hash)
+    b.push_u32_le(s.count)
+    if s.mcp1.len() <= MAX_STACK_MCP1_BYTES {
+        w_bytes(mut b, s.mcp1.view_of())
+    } else {
+        b.push_u32_le(0u32)
+    }
+}
+
+// --- Fail-closed reader cursor ---
+
+/// Simple offset + error flag cursor over a caller-borrowed `[u8]` slice.
+@derive(Copy)
+pub struct Cur {
+    /// Current read offset.
+    pub off: u64
+    /// `true` once any read failed bounds/validation.
+    pub bad: bool
+}
+
+/// Creates a `Cur` at offset `0`.
+@budget(max_heap_allocs: 0)
+pub fn Cur.new() -> Cur { Cur { off: 0u64, bad: false } }
+
+/// Reads one `u8`.
+@budget(max_heap_allocs: 0)
+pub fn r_u8(src: [u8], mut c: Cur) -> u8 {
+    if c.bad || c.off + 1u64 > src.len() { c.bad = true; return 0u8 }
+    let v: u8 = src[c.off]
+    c.off += 1u64
+    v
+}
+
+/// Reads one `bool` (`0` or `1`; any other byte marks `c.bad`).
+@budget(max_heap_allocs: 0)
+pub fn r_bool(src: [u8], mut c: Cur) -> bool {
+    let v: u8 = r_u8(src, mut c)
+    if v > 1u8 { c.bad = true; return false }
+    v == 1u8
+}
+
+/// Reads one `u16` LE.
+@budget(max_heap_allocs: 0)
+pub fn r_u16(src: [u8], mut c: Cur) -> u16 {
+    if c.bad || c.off + 2u64 > src.len() { c.bad = true; return 0u16 }
+    let v: u16 = wire.get_u16_le(src, c.off)
+    c.off += 2u64
+    v
+}
+
+/// Reads one `u32` LE.
+@budget(max_heap_allocs: 0)
+pub fn r_u32(src: [u8], mut c: Cur) -> u32 {
+    if c.bad || c.off + 4u64 > src.len() { c.bad = true; return 0u32 }
+    let v: u32 = wire.get_u32_le(src, c.off)
+    c.off += 4u64
+    v
+}
+
+/// Reads one `u64` LE.
+@budget(max_heap_allocs: 0)
+pub fn r_u64(src: [u8], mut c: Cur) -> u64 {
+    if c.bad || c.off + 8u64 > src.len() { c.bad = true; return 0u64 }
+    let v: u64 = wire.get_u64_le(src, c.off)
+    c.off += 8u64
+    v
+}
+
+/// Reads one `i16` LE.
+@budget(max_heap_allocs: 0)
+pub fn r_i16(src: [u8], mut c: Cur) -> i16 { bits_i16(r_u16(src, mut c)) }
+/// Reads one `i32` LE.
+@budget(max_heap_allocs: 0)
+pub fn r_i32(src: [u8], mut c: Cur) -> i32 { bits_i32(r_u32(src, mut c)) }
+/// Reads one `i64` LE.
+@budget(max_heap_allocs: 0)
+pub fn r_i64(src: [u8], mut c: Cur) -> i64 { bits_i64(r_u64(src, mut c)) }
+
+/// Reads a `Pos3`.
+@budget(max_heap_allocs: 0)
+pub fn r_pos3(src: [u8], mut c: Cur) -> Pos3 {
+    let x: i32 = r_i32(src, mut c)
+    let y: i32 = r_i32(src, mut c)
+    let z: i32 = r_i32(src, mut c)
+    Pos3 { x, y, z }
+}
+
+/// Reads a `DimPos`.
+@budget(max_heap_allocs: 0)
+pub fn r_dpos(src: [u8], mut c: Cur) -> DimPos {
+    let d: i32 = r_i32(src, mut c)
+    let x: i32 = r_i32(src, mut c)
+    let y: i32 = r_i32(src, mut c)
+    let z: i32 = r_i32(src, mut c)
+    DimPos { dim: d, x, y, z }
+}
+
+/// Reads a `u32`-prefixed byte vector capped at `max_len`.
+pub fn r_bytes(src: [u8], mut c: Cur, max_len: u64) -> Vec<u8> {
+    let n: u64 = r_u32(src, mut c).to_u64()
+    if c.bad || n > max_len || c.off + n > src.len() {
+        c.bad = true
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n { out.push(src[c.off + i]); i += 1u64 }
+    c.off += n
+    out
+}
+
+/// Reads a `u16`-prefixed validated UTF-8 string capped at `max_len`.
+pub fn r_str(src: [u8], mut c: Cur, max_len: u64) -> str {
+    let n: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || n > max_len || c.off + n > src.len() {
+        c.bad = true
+        return ""
+    }
+    let sl: [u8] = src[c.off..(c.off + n)]
+    c.off += n
+    let s: str = std.text.from_utf8_slice(sl) ?? { c.bad = true; return "" }
+    s
+}
+
+/// Reads a `SlotSnap`.
+@budget(max_heap_allocs: 0)
+pub fn r_snap(src: [u8], mut c: Cur) -> SlotSnap {
+    let h: u64 = r_u64(src, mut c)
+    let cnt: u32 = r_u32(src, mut c)
+    let mid: u32 = r_u32(src, mut c)
+    SlotSnap { item_hash: h, count: cnt, meta_id: mid }
+}
+
+/// Reads a `SavedStack` (sets `meta_id = 0` so caller re-interns `mcp1` lazily on demand).
+pub fn r_stack(src: [u8], mut c: Cur) -> SavedStack {
+    let h: u64 = r_u64(src, mut c)
+    if c.bad || h == 0u64 { return SavedStack.empty() }
+    let cnt: u32 = r_u32(src, mut c)
+    if cnt == 0u32 || cnt > 9999u32 { c.bad = true; return SavedStack.empty() }
+    let m: Vec<u8> = r_bytes(src, mut c, MAX_STACK_MCP1_BYTES)
+    if c.bad { return SavedStack.empty() }
+    SavedStack { item_hash: h, count: cnt, meta_id: 0u32, mcp1: move m }
+}
+
+// --- Enum ordinal helpers ---
+
+/// Encodes `ShapeOp` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn op_to_u8(v: ShapeOp) -> u8 { match v { .Union => 0u8, .Subtract => 1u8, .Intersect => 2u8 } }
+/// Decodes `ShapeOp` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn op_from_u8(v: u8) -> Option<ShapeOp> {
+    match v { 0u8 => .Some(.Union), 1u8 => .Some(.Subtract), 2u8 => .Some(.Intersect), _ => .None }
+}
+/// Encodes `ShapeRot` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn srot_to_u8(v: ShapeRot) -> u8 { match v { .None => 0u8, .X => 1u8, .Y => 2u8, .Z => 3u8 } }
+/// Decodes `ShapeRot` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn srot_from_u8(v: u8) -> Option<ShapeRot> {
+    match v { 0u8 => .Some(.None), 1u8 => .Some(.X), 2u8 => .Some(.Y), 3u8 => .Some(.Z), _ => .None }
+}
+/// Encodes `BuilderMode` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn bmode_to_u8(v: BuilderMode) -> u8 {
+    match v { .Copy => 0u8, .Move => 1u8, .Swap => 2u8, .Back => 3u8, .Collect => 4u8 }
+}
+/// Decodes `BuilderMode` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn bmode_from_u8(v: u8) -> Option<BuilderMode> {
+    match v { 0u8 => .Some(.Copy), 1u8 => .Some(.Move), 2u8 => .Some(.Swap), 3u8 => .Some(.Back), 4u8 => .Some(.Collect), _ => .None }
+}
+/// Encodes `AnchorMode` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn anchor_to_u8(v: AnchorMode) -> u8 { match v { .Sw => 0u8, .Se => 1u8, .Nw => 2u8, .Ne => 3u8 } }
+/// Decodes `AnchorMode` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn anchor_from_u8(v: u8) -> Option<AnchorMode> {
+    match v { 0u8 => .Some(.Sw), 1u8 => .Some(.Se), 2u8 => .Some(.Nw), 3u8 => .Some(.Ne), _ => .None }
+}
+/// Encodes `RotateMode` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn rot_to_u8(v: RotateMode) -> u8 { match v { .Rot0 => 0u8, .Rot90 => 1u8, .Rot180 => 2u8, .Rot270 => 3u8 } }
+/// Decodes `RotateMode` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn rot_from_u8(v: u8) -> Option<RotateMode> {
+    match v { 0u8 => .Some(.Rot0), 1u8 => .Some(.Rot90), 2u8 => .Some(.Rot180), 3u8 => .Some(.Rot270), _ => .None }
+}
+/// Encodes `RedstoneMode` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn rs_to_u8(v: RedstoneMode) -> u8 { match v { .Ignored => 0u8, .Off => 1u8, .On => 2u8 } }
+/// Decodes `RedstoneMode` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn rs_from_u8(v: u8) -> Option<RedstoneMode> {
+    match v { 0u8 => .Some(.Ignored), 1u8 => .Some(.Off), 2u8 => .Some(.On), _ => .None }
+}
+/// Encodes `ShieldRenderMode` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn shrm_to_u8(v: ShieldRenderMode) -> u8 {
+    match v { .Invisible => 0u8, .Shield => 1u8, .Mimic => 2u8, .Transp => 3u8, .Solid => 4u8 }
+}
+/// Decodes `ShieldRenderMode` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn shrm_from_u8(v: u8) -> Option<ShieldRenderMode> {
+    match v { 0u8 => .Some(.Invisible), 1u8 => .Some(.Shield), 2u8 => .Some(.Mimic), 3u8 => .Some(.Transp), 4u8 => .Some(.Solid), _ => .None }
+}
+/// Encodes `ShieldTex` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn shtex_to_u8(v: ShieldTex) -> u8 { match v { .Shield => 0u8, .Stripes => 1u8 } }
+/// Decodes `ShieldTex` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn shtex_from_u8(v: u8) -> Option<ShieldTex> {
+    match v { 0u8 => .Some(.Shield), 1u8 => .Some(.Stripes), _ => .None }
+}
+/// Encodes `DamageMode` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn dmg_to_u8(v: DamageMode) -> u8 { match v { .Generic => 0u8, .Player => 1u8 } }
+/// Decodes `DamageMode` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn dmg_from_u8(v: u8) -> Option<DamageMode> {
+    match v { 0u8 => .Some(.Generic), 1u8 => .Some(.Player), _ => .None }
+}
+/// Encodes `ShieldFilterKind` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn sfk_to_u8(v: ShieldFilterKind) -> u8 {
+    match v { .All => 0u8, .Hostile => 1u8, .Passive => 2u8, .Player => 3u8, .Item => 4u8 }
+}
+/// Decodes `ShieldFilterKind` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn sfk_from_u8(v: u8) -> Option<ShieldFilterKind> {
+    match v { 0u8 => .Some(.All), 1u8 => .Some(.Hostile), 2u8 => .Some(.Passive), 3u8 => .Some(.Player), 4u8 => .Some(.Item), _ => .None }
+}
+/// Encodes `ProjectorOp` as `u8`.
+@budget(max_heap_allocs: 0)
+pub fn pop_to_u8(v: ProjectorOp) -> u8 {
+    match v {
+        .None => 0u8, .On => 1u8, .Off => 2u8, .Scan => 3u8,
+        .Offset => 4u8, .Rot => 5u8, .Scale => 6u8, .GrayOn => 7u8, .GrayOff => 8u8,
+    }
+}
+/// Decodes `ProjectorOp` from `u8`.
+@budget(max_heap_allocs: 0)
+pub fn pop_from_u8(v: u8) -> Option<ProjectorOp> {
+    match v {
+        0u8 => .Some(.None), 1u8 => .Some(.On), 2u8 => .Some(.Off), 3u8 => .Some(.Scan),
+        4u8 => .Some(.Offset), 5u8 => .Some(.Rot), 6u8 => .Some(.Scale), 7u8 => .Some(.GrayOn), 8u8 => .Some(.GrayOff),
+        _ => .None,
+    }
+}
+
+/// Packs `BuilderState` boolean flags into a 6-bit `u8`.
+@budget(max_heap_allocs: 0)
+pub fn pack_builder_flags(s: BuilderState) -> u8 {
+    let f: u8 = 0u8
+    if s.silent { f = f | 1u8 }
+    if s.support_mode { f = f | 2u8 }
+    if s.entity_mode { f = f | 4u8 }
+    if s.loop_mode { f = f | 8u8 }
+    if s.wait_mode { f = f | 16u8 }
+    if s.hilight_mode { f = f | 32u8 }
+    f
+}
+
+/// Packs `ProjectorState` boolean flags into a 6-bit `u8`.
+@budget(max_heap_allocs: 0)
+pub fn pack_projector_flags(s: ProjectorState) -> u8 {
+    let f: u8 = 0u8
+    if s.auto_rotate { f = f | 1u8 }
+    if s.scanline { f = f | 2u8 }
+    if s.sound { f = f | 4u8 }
+    if s.grayscale { f = f | 8u8 }
+    if s.render_models { f = f | 16u8 }
+    if s.projecting { f = f | 32u8 }
+    f
+}
+
+// --- Item component codecs ---
+
+/// Writes `ShapeCardData` into `b`.
+pub fn w_shape_card(mut b: std.bytes.Bytes, d: ShapeCardData) {
+    b.push_u32_le(MAGIC_COMP)
+    b.push_byte(1u8)
+    w_i32(mut b, d.channel)
+    b.push_byte(shape_to_u8(d.shape))
+    w_bool(mut b, d.solid)
+    w_pos3(mut b, d.dim)
+    w_pos3(mut b, d.offset)
+    b.push_byte(d.void_mask & VOID_MASK)
+    w_bool(mut b, d.tag_matching)
+    w_i32(mut b, d.scan_id)
+    b.push_u64_le(d.ghost_item_hash)
+    b.push_byte(if d.mark_mode <= 2u8 { d.mark_mode } else { 0u8 })
+    w_bool(mut b, d.has_mark_builder)
+    w_dpos(mut b, d.mark_builder)
+    w_bool(mut b, d.has_mark_corner1)
+    w_pos3(mut b, d.mark_corner1)
+    let n: u64 = if d.children.len() > COMPOSER_SLOTS { COMPOSER_SLOTS } else { d.children.len() }
+    b.push_byte(n.to_u8())
+    let i: u64 = 0u64
+    while i < n {
+        let ch: ShapeChild = d.children[i]
+        b.push_byte(shape_to_u8(ch.shape))
+        w_bool(mut b, ch.solid)
+        w_pos3(mut b, ch.dim)
+        w_pos3(mut b, ch.offset)
+        w_i32(mut b, ch.scan_id)
+        b.push_byte(op_to_u8(ch.modifier.op))
+        w_bool(mut b, ch.modifier.flip_y)
+        b.push_byte(srot_to_u8(ch.modifier.rot))
+        b.push_u64_le(ch.ghost_item_hash)
+        i += 1u64
+    }
+}
+
+/// Reads `ShapeCardData` from `src` at `c`.
+pub fn r_shape_card(src: [u8], mut c: Cur) -> ShapeCardData {
+    let magic: u32 = r_u32(src, mut c)
+    let ver: u8 = r_u8(src, mut c)
+    if c.bad || magic != MAGIC_COMP || ver != 1u8 { c.bad = true; return ShapeCardData.default() }
+    let channel: i32 = r_i32(src, mut c)
+    let sh_u: u8 = r_u8(src, mut c)
+    let .Some(shape) = shape_from_u8(sh_u) else { c.bad = true; return ShapeCardData.default() }
+    let solid: bool = r_bool(src, mut c)
+    let dim: Pos3 = clamp_shape_dim(r_pos3(src, mut c), 512i32)
+    let offset: Pos3 = clamp_shape_offset(r_pos3(src, mut c), 4096i32)
+    let void_mask: u8 = r_u8(src, mut c) & VOID_MASK
+    let tag_matching: bool = r_bool(src, mut c)
+    let scan_id: i32 = r_i32(src, mut c)
+    let ghost: u64 = r_u64(src, mut c)
+    let mark_mode: u8 = r_u8(src, mut c)
+    if mark_mode > 2u8 { c.bad = true; return ShapeCardData.default() }
+    let has_mb: bool = r_bool(src, mut c)
+    let mb: DimPos = r_dpos(src, mut c)
+    let has_c1: bool = r_bool(src, mut c)
+    let c1: Pos3 = r_pos3(src, mut c)
+    let n: u64 = r_u8(src, mut c).to_u64()
+    if c.bad || n > COMPOSER_SLOTS { c.bad = true; return ShapeCardData.default() }
+    let chs: Vec<ShapeChild> = Vec.with_capacity<ShapeChild>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(cs) = shape_from_u8(r_u8(src, mut c)) else { c.bad = true; return ShapeCardData.default() }
+        let csol: bool = r_bool(src, mut c)
+        let cdim: Pos3 = clamp_shape_dim(r_pos3(src, mut c), 512i32)
+        let coff: Pos3 = clamp_shape_offset(r_pos3(src, mut c), 4096i32)
+        let csid: i32 = r_i32(src, mut c)
+        let .Some(cop) = op_from_u8(r_u8(src, mut c)) else { c.bad = true; return ShapeCardData.default() }
+        let cflip: bool = r_bool(src, mut c)
+        let .Some(crot) = srot_from_u8(r_u8(src, mut c)) else { c.bad = true; return ShapeCardData.default() }
+        let cg: u64 = r_u64(src, mut c)
+        chs.push(ShapeChild {
+            shape: cs, solid: csol, dim: cdim, offset: coff, scan_id: csid,
+            modifier: ShapeModifier { op: cop, flip_y: cflip, rot: crot },
+            ghost_item_hash: cg,
+        })
+        i += 1u64
+    }
+    if c.bad { return ShapeCardData.default() }
+    ShapeCardData {
+        channel, shape, solid, dim, offset, void_mask, tag_matching,
+        scan_id: if scan_id < 0i32 { 0i32 } else { scan_id },
+        ghost_item_hash: ghost, mark_mode, has_mark_builder: has_mb, mark_builder: mb,
+        has_mark_corner1: has_c1, mark_corner1: c1, children: move chs,
+    }
+}
+
+/// Encodes `ShapeCardData` to a byte vector.
+pub fn encode_shape_card(d: ShapeCardData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    w_shape_card(mut b, d)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `ShapeCardData` from a byte slice (exact length check).
+pub fn decode_shape_card(src: [u8]) -> Option<ShapeCardData> {
+    let c: Cur = Cur.new()
+    let d: ShapeCardData = r_shape_card(src, mut c)
+    if c.bad || c.off != src.len() { .None } else { .Some(move d) }
+}
+
+/// Encodes `FilterData` to a byte vector.
+pub fn encode_filter(d: FilterData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_u32_le(MAGIC_COMP)
+    b.push_byte(2u8)
+    let fl: u8 = (if d.blacklist { 1u8 } else { 0u8 })
+        | (if d.match_damage { 2u8 } else { 0u8 })
+        | (if d.match_components { 4u8 } else { 0u8 })
+        | (if d.match_mod { 8u8 } else { 0u8 })
+    b.push_byte(fl)
+    let cnt: u8 = 0u8
+    let i: u64 = 0u64
+    while i < d.entries.len() && i < FILTER_SLOTS {
+        if d.entries[i].item_hash != 0u64 { cnt += 1u8 }
+        i += 1u64
+    }
+    b.push_byte(cnt)
+    let j: u64 = 0u64
+    while j < d.entries.len() && j < FILTER_SLOTS {
+        let e: FilterEntry = d.entries[j]
+        if e.item_hash != 0u64 {
+            b.push_byte(j.to_u8())
+            b.push_u64_le(e.item_hash)
+            b.push_u64_le(e.comp_hash)
+            b.push_u32_le(e.damage)
+            b.push_u64_le(e.ns_hash)
+        }
+        j += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `FilterData` from a byte slice.
+pub fn decode_filter(src: [u8]) -> Option<FilterData> {
+    let c: Cur = Cur.new()
+    let magic: u32 = r_u32(src, mut c)
+    let ver: u8 = r_u8(src, mut c)
+    if c.bad || magic != MAGIC_COMP || ver != 2u8 { return .None }
+    let fl: u8 = r_u8(src, mut c)
+    let cnt: u64 = r_u8(src, mut c).to_u64()
+    if c.bad || cnt > FILTER_SLOTS { return .None }
+    let out: FilterData = FilterData.default()
+    out.blacklist = (fl & 1u8) != 0u8
+    out.match_damage = (fl & 2u8) != 0u8
+    out.match_components = (fl & 4u8) != 0u8
+    out.match_mod = (fl & 8u8) != 0u8
+    let i: u64 = 0u64
+    while i < cnt {
+        let idx: u64 = r_u8(src, mut c).to_u64()
+        let ih: u64 = r_u64(src, mut c)
+        let ch: u64 = r_u64(src, mut c)
+        let dmg: u32 = r_u32(src, mut c)
+        let nh: u64 = r_u64(src, mut c)
+        if c.bad || idx >= FILTER_SLOTS { return .None }
+        out.entries[idx] = FilterEntry { item_hash: ih, comp_hash: ch, damage: dmg, ns_hash: nh }
+        i += 1u64
+    }
+    if c.bad || c.off != src.len() { .None } else { .Some(move out) }
+}
+
+/// Encodes `WrenchData`.
+pub fn encode_wrench(d: WrenchData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u32_le(MAGIC_COMP)
+    b.push_byte(3u8)
+    w_bool(mut b, d.select_mode)
+    w_bool(mut b, d.has_selected)
+    w_dpos(mut b, d.selected)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `WrenchData`.
+pub fn decode_wrench(src: [u8]) -> Option<WrenchData> {
+    let c: Cur = Cur.new()
+    if r_u32(src, mut c) != MAGIC_COMP || r_u8(src, mut c) != 3u8 { return .None }
+    let sm: bool = r_bool(src, mut c)
+    let hs: bool = r_bool(src, mut c)
+    let sel: DimPos = r_dpos(src, mut c)
+    if c.bad || c.off != src.len() { .None } else { .Some(WrenchData { select_mode: sm, has_selected: hs, selected: sel }) }
+}
+
+/// Encodes `VehicleData`.
+pub fn encode_vehicle(d: VehicleData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + d.blocks.len() * 5u64)
+    b.push_u32_le(MAGIC_COMP)
+    b.push_byte(4u8)
+    w_str(mut b, d.name, MAX_NAME_BYTES)
+    w_str(mut b, d.desired_dest, MAX_NAME_BYTES)
+    let pn: u64 = if d.palette.len() > 4096u64 { 4096u64 } else { d.palette.len() }
+    b.push_u16_le(pn.to_u16())
+    let i: u64 = 0u64
+    while i < pn { w_str(mut b, d.palette[i], 256u64); i += 1u64 }
+    let bn: u64 = if d.blocks.len() > 4096u64 { 4096u64 } else { d.blocks.len() }
+    b.push_u16_le(bn.to_u16())
+    let j: u64 = 0u64
+    while j < bn {
+        let vb: VehicleBlock = d.blocks[j]
+        b.push_byte(vb.rx)
+        b.push_byte(vb.ry)
+        b.push_byte(vb.rz)
+        b.push_u16_le(vb.pal_idx)
+        j += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `VehicleData`.
+pub fn decode_vehicle(src: [u8]) -> Option<VehicleData> {
+    let c: Cur = Cur.new()
+    if r_u32(src, mut c) != MAGIC_COMP || r_u8(src, mut c) != 4u8 { return .None }
+    let name: str = r_str(src, mut c, MAX_NAME_BYTES)
+    let dest: str = r_str(src, mut c, MAX_NAME_BYTES)
+    let pn: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || pn > 4096u64 { return .None }
+    let pal: Vec<str> = Vec.with_capacity<str>(pn)
+    let i: u64 = 0u64
+    while i < pn { pal.push(r_str(src, mut c, 256u64)); i += 1u64 }
+    let bn: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || bn > 4096u64 { return .None }
+    let bl: Vec<VehicleBlock> = Vec.with_capacity<VehicleBlock>(bn)
+    let j: u64 = 0u64
+    while j < bn {
+        let rx: u8 = r_u8(src, mut c)
+        let ry: u8 = r_u8(src, mut c)
+        let rz: u8 = r_u8(src, mut c)
+        let pi: u16 = r_u16(src, mut c)
+        if c.bad || rx >= 16u8 || ry >= 16u8 || rz >= 16u8 || pi.to_u64() >= pn { return .None }
+        bl.push(VehicleBlock { rx, ry, rz, pal_idx: pi })
+        j += 1u64
+    }
+    if c.bad || c.off != src.len() { .None } else {
+        .Some(VehicleData { name, desired_dest: dest, palette: move pal, blocks: move bl })
+    }
+}
+
+/// Encodes `VehicleModuleData`.
+pub fn encode_vehicle_module(d: VehicleModuleData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u32_le(MAGIC_COMP)
+    b.push_byte(5u8)
+    w_bool(mut b, d.bound)
+    w_dpos(mut b, d.target)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `VehicleModuleData`.
+pub fn decode_vehicle_module(src: [u8]) -> Option<VehicleModuleData> {
+    let c: Cur = Cur.new()
+    if r_u32(src, mut c) != MAGIC_COMP || r_u8(src, mut c) != 5u8 { return .None }
+    let bound: bool = r_bool(src, mut c)
+    let target: DimPos = r_dpos(src, mut c)
+    if c.bad || c.off != src.len() { .None } else { .Some(VehicleModuleData { bound, target }) }
+}
+
+// --- Canonical unwrapped MCP1 helpers ---
+
+/// Extracts the low 32-bit `meta_id` from a `marrow.StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn stack_meta_id(s: marrow.StackHandle) -> u32 {
+    (s.aux_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Reads canonical `MCP1` bytes for `meta_id` from the live host (client or server).
+pub fn read_host_mcp1(meta_id: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == component.META_ID_EMPTY {
+        return .Some(component.empty_patch_bytes())
+    }
+    if meta_id == marrow.META_ID_INVALID { return .None }
+    let small: [u8; 1024] = [0u8; 1024]
+    let n: i64 = marrow.WorldRead.component_read(meta_id, 0u64, mut small)
+    if n <= 0i64 || n.to_u64() > component.MAX_PATCH_BYTES { return .None }
+    let need: u64 = n.to_u64()
+    if need <= 1024u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(need)
+        let i: u64 = 0u64
+        while i < need { out.push(small[i]); i += 1u64 }
+        return .Some(move out)
+    }
+    let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let n2: i64 = marrow.WorldRead.component_read(meta_id, 0u64, mut big.view_of_mut())
+    if n2 != n { return .None }
+    .Some(move big)
+}
+
+/// Reads a single component key's payload from raw `MCP1` bytes (unwrapping host `custom_data` if present).
+pub fn mcp1_get_key(raw: [u8], key: str) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 || component.is_empty_canonical_patch(raw) { return .None }
+    let .Some(unwrapped) = component.unwrap_host_custom_data_mcp1(raw) else { return .None }
+    let .Some(patch) = component.decode_patch(unwrapped.view_of()) else { return .None }
+    let .Some(p) = patch.get_payload(key) else { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(p.len())
+    let i: u64 = 0u64
+    while i < p.len() { out.push(p[i]); i += 1u64 }
+    .Some(move out)
+}
+
+/// Sets `key = payload` (and optional `marrow:energy` + `marrow:bar`) on unwrapped canonical `MCP1` bytes,
+/// preserving all sibling components.
+pub fn mcp1_set_key(
+    base_raw: [u8],
+    key: str,
+    payload: [u8],
+    has_energy: bool,
+    energy: i64,
+    max_energy: i64,
+) -> Option<Vec<u8>> {
+    let patch: component.ComponentPatch = if base_raw.len() == 0u64 || component.is_empty_canonical_patch(base_raw) {
+        component.ComponentPatch.new()
+    } else {
+        let .Some(unwrapped) = component.unwrap_host_custom_data_mcp1(base_raw) else { return .None }
+        let .Some(p) = component.decode_patch(unwrapped.view_of()) else { return .None }
+        p
+    }
+    if payload.len() == 0u64 {
+        let _ = patch.clear_key(key)
+    } else {
+        patch.set_key(key, payload)
+    }
+    if has_energy {
+        let cap: i64 = if max_energy < 0i64 { 0i64 } else { max_energy }
+        let e: i64 = clamp_i64(energy, 0i64, cap)
+        if e > 0i64 {
+            let ep: Vec<u8> = component.encode_energy_i64(e)
+            patch.set_key(component.KEY_ENERGY, ep.view_of())
+            if cap > 0i64 && e < cap {
+                let w: u8 = clamp_i64((e * 13i64 + cap / 2i64) / cap, 0i64, 13i64).to_u8()
+                let bar: [u8; 5] = component.encode_bar_payload(w, 0xCC2222u32)
+                patch.set_key(component.KEY_BAR, bar)
+            } else {
+                let _ = patch.clear_key(component.KEY_BAR)
+            }
+        } else {
+            let _ = patch.clear_key(component.KEY_ENERGY)
+            let _ = patch.clear_key(component.KEY_BAR)
+        }
+    }
+    if patch.is_empty() {
+        return .Some(component.empty_patch_bytes())
+    }
+    component.encode_patch_checked(patch)
+}
+
+/// Interns `key = payload` onto `base_meta_id` as unwrapped canonical `MCP1`.
+pub fn intern_mcp1_key(
+    base_meta_id: u32,
+    key: str,
+    payload: [u8],
+    has_energy: bool,
+    energy: i64,
+    max_energy: i64,
+) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(base) = read_host_mcp1(base_meta_id) else { return .None }
+    let .Some(next) = mcp1_set_key(base.view_of(), key, payload, has_energy, energy, max_energy) else { return .None }
+    if component.is_empty_canonical_patch(next.view_of()) {
+        return .Some(component.META_ID_EMPTY)
+    }
+    let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, next.view_of())
+    if mid == marrow.META_ID_INVALID { .None } else { .Some(mid) }
+}
+
+/// Reads `ShapeCardData` from a `SavedStack` (using its stored `mcp1` bytes).
+pub fn read_shape_card_saved(s: SavedStack) -> ShapeCardData {
+    if s.is_empty() || s.mcp1.is_empty() { return ShapeCardData.default() }
+    match mcp1_get_key(s.mcp1.view_of(), COMP_SHAPECARD) {
+        .Some(p) => decode_shape_card(p.view_of()) ?? ShapeCardData.default(),
+        .None => ShapeCardData.default(),
+    }
+}
+
+/// Reads `ShapeCardData` from a live `meta_id`.
+pub fn read_shape_card_live(meta_id: u32) -> ShapeCardData needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == marrow.META_ID_INVALID { return ShapeCardData.default() }
+    let .Some(raw) = read_host_mcp1(meta_id) else { return ShapeCardData.default() }
+    match mcp1_get_key(raw.view_of(), COMP_SHAPECARD) {
+        .Some(p) => decode_shape_card(p.view_of()) ?? ShapeCardData.default(),
+        .None => ShapeCardData.default(),
+    }
+}
+
+/// Writes `ShapeCardData` into a `SavedStack` and re-interns its live `meta_id`.
+pub fn write_shape_card_saved(mut s: SavedStack, d: ShapeCardData) -> bool needs { marrow.WorldWrite } {
+    if s.is_empty() { return false }
+    let enc: Vec<u8> = encode_shape_card(d)
+    let .Some(next) = mcp1_set_key(s.mcp1.view_of(), COMP_SHAPECARD, enc.view_of(), false, 0i64, 0i64) else {
+        return false
+    }
+    let mid: u32 = if component.is_empty_canonical_patch(next.view_of()) {
+        component.META_ID_EMPTY
+    } else {
+        marrow.WorldWrite.component_merge(component.META_ID_EMPTY, next.view_of())
+    }
+    if mid == marrow.META_ID_INVALID { return false }
+    s.mcp1 = move next
+    s.meta_id = mid
+    true
+}
+
+/// Reads `FilterData` from a `SavedStack`.
+pub fn read_filter_saved(s: SavedStack) -> FilterData {
+    if s.is_empty() || s.mcp1.is_empty() { return FilterData.default() }
+    match mcp1_get_key(s.mcp1.view_of(), COMP_FILTER) {
+        .Some(p) => decode_filter(p.view_of()) ?? FilterData.default(),
+        .None => FilterData.default(),
+    }
+}
+
+/// Reads `FilterData` from a live `meta_id`.
+pub fn read_filter_live(meta_id: u32) -> FilterData needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == marrow.META_ID_INVALID { return FilterData.default() }
+    let .Some(raw) = read_host_mcp1(meta_id) else { return FilterData.default() }
+    match mcp1_get_key(raw.view_of(), COMP_FILTER) {
+        .Some(p) => decode_filter(p.view_of()) ?? FilterData.default(),
+        .None => FilterData.default(),
+    }
+}
+
+/// Reads `WrenchData` from a live `meta_id`.
+pub fn read_wrench_live(meta_id: u32) -> WrenchData needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == marrow.META_ID_INVALID { return WrenchData.default() }
+    let .Some(raw) = read_host_mcp1(meta_id) else { return WrenchData.default() }
+    match mcp1_get_key(raw.view_of(), COMP_WRENCH) {
+        .Some(p) => decode_wrench(p.view_of()) ?? WrenchData.default(),
+        .None => WrenchData.default(),
+    }
+}
+
+/// Reads `VehicleData` from a `SavedStack`.
+pub fn read_vehicle_saved(s: SavedStack) -> VehicleData {
+    if s.is_empty() || s.mcp1.is_empty() { return VehicleData.default() }
+    match mcp1_get_key(s.mcp1.view_of(), COMP_VEHICLE) {
+        .Some(p) => decode_vehicle(p.view_of()) ?? VehicleData.default(),
+        .None => VehicleData.default(),
+    }
+}
+
+/// Reads `VehicleData` from a live `meta_id`.
+pub fn read_vehicle_live(meta_id: u32) -> VehicleData needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == marrow.META_ID_INVALID { return VehicleData.default() }
+    let .Some(raw) = read_host_mcp1(meta_id) else { return VehicleData.default() }
+    match mcp1_get_key(raw.view_of(), COMP_VEHICLE) {
+        .Some(p) => decode_vehicle(p.view_of()) ?? VehicleData.default(),
+        .None => VehicleData.default(),
+    }
+}
+
+/// Writes `VehicleData` into a `SavedStack` and re-interns its live `meta_id`.
+pub fn write_vehicle_saved(mut s: SavedStack, d: VehicleData) -> bool needs { marrow.WorldWrite } {
+    if s.is_empty() { return false }
+    let enc: Vec<u8> = encode_vehicle(d)
+    let .Some(next) = mcp1_set_key(s.mcp1.view_of(), COMP_VEHICLE, enc.view_of(), false, 0i64, 0i64) else {
+        return false
+    }
+    let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, next.view_of())
+    if mid == marrow.META_ID_INVALID { return false }
+    s.mcp1 = move next
+    s.meta_id = mid
+    true
+}
+
+/// Reads `VehicleModuleData` from a live `meta_id`.
+pub fn read_vehicle_module_live(meta_id: u32) -> VehicleModuleData needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == marrow.META_ID_INVALID { return VehicleModuleData.default() }
+    let .Some(raw) = read_host_mcp1(meta_id) else { return VehicleModuleData.default() }
+    match mcp1_get_key(raw.view_of(), COMP_VEHICLE_MODULE) {
+        .Some(p) => decode_vehicle_module(p.view_of()) ?? VehicleModuleData.default(),
+        .None => VehicleModuleData.default(),
+    }
+}
+
+/// Reads stored `marrow:energy` from a live `meta_id` (returns `0` if absent).
+pub fn read_energy_live(meta_id: u32) -> i64 needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == marrow.META_ID_INVALID { return 0i64 }
+    let .Some(raw) = read_host_mcp1(meta_id) else { return 0i64 }
+    let .Some(ep) = mcp1_get_key(raw.view_of(), component.KEY_ENERGY) else { return 0i64 }
+    let v: i64 = component.decode_energy_i64(ep.view_of()) ?? 0i64
+    if v < 0i64 { 0i64 } else { v }
+}
+
+// --- Machine state codecs (shared by `RFTW` world save and `COMP_MACHINE` item drops) ---
+
+/// Writes `BuilderState` (excluding transient `support_placed` / `forced_chunk` when `for_item` is `true`).
+pub fn w_builder(mut b: std.bytes.Bytes, s: BuilderState, for_item: bool) {
+    w_i64(mut b, s.energy)
+    w_i32(mut b, s.infuse)
+    b.push_byte(rs_to_u8(s.rs_mode))
+    b.push_byte(bmode_to_u8(s.mode))
+    b.push_byte(anchor_to_u8(s.anchor))
+    b.push_byte(rot_to_u8(s.rotate))
+    let fl: u8 = if for_item { pack_builder_flags(s) & 0xFDu8 } else { pack_builder_flags(s) }
+    b.push_byte(fl)
+    w_stack(mut b, s.slot_card)
+    w_stack(mut b, s.slot_filter)
+    w_bool(mut b, !for_item && s.box_valid)
+    w_pos3(mut b, s.min_box)
+    w_pos3(mut b, s.max_box)
+    w_bool(mut b, !for_item && s.has_scan)
+    w_pos3(mut b, s.scan)
+    b.push_u64_le(if for_item { 0u64 } else { s.done_count })
+    b.push_u64_le(if for_item { 0u64 } else { s.total_count })
+    w_i32(mut b, s.collect_xp)
+    w_str(mut b, s.owner_name, MAX_NAME_BYTES)
+    let on: u64 = if s.overflow.len() > 256u64 { 256u64 } else { s.overflow.len() }
+    b.push_u16_le(on.to_u16())
+    let i: u64 = 0u64
+    while i < on { w_stack(mut b, s.overflow[i]); i += 1u64 }
+    let sn: u64 = if for_item { 0u64 } else if s.support_placed.len() > 16384u64 { 16384u64 } else { s.support_placed.len() }
+    b.push_u16_le(sn.to_u16())
+    let j: u64 = 0u64
+    while j < sn { w_pos3(mut b, s.support_placed[j]); j += 1u64 }
+}
+
+/// Reads `BuilderState`.
+pub fn r_builder(src: [u8], mut c: Cur) -> BuilderState {
+    let s: BuilderState = BuilderState.new()
+    s.energy = clamp_i64(r_i64(src, mut c), 0i64, CFG_INT_MAX.to_i64())
+    s.infuse = clamp_i32(r_i32(src, mut c), 0i32, MAX_INFUSE)
+    let .Some(rsm) = rs_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    let .Some(bm) = bmode_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    let .Some(am) = anchor_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    let .Some(rm) = rot_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    let fl: u8 = r_u8(src, mut c)
+    s.rs_mode = rsm
+    s.mode = bm
+    s.anchor = am
+    s.rotate = rm
+    s.silent = (fl & 1u8) != 0u8
+    s.support_mode = (fl & 2u8) != 0u8
+    s.entity_mode = (fl & 4u8) != 0u8
+    s.loop_mode = (fl & 8u8) != 0u8
+    s.wait_mode = (fl & 16u8) != 0u8
+    s.hilight_mode = (fl & 32u8) != 0u8
+    s.slot_card = r_stack(src, mut c)
+    s.slot_filter = r_stack(src, mut c)
+    s.box_valid = r_bool(src, mut c)
+    s.min_box = r_pos3(src, mut c)
+    s.max_box = r_pos3(src, mut c)
+    s.has_scan = r_bool(src, mut c)
+    s.scan = r_pos3(src, mut c)
+    s.done_count = r_u64(src, mut c)
+    s.total_count = r_u64(src, mut c)
+    s.collect_xp = clamp_i32(r_i32(src, mut c), 0i32, 1_000_000i32)
+    s.owner_name = r_str(src, mut c, MAX_NAME_BYTES)
+    let on: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || on > 256u64 { c.bad = true; return s }
+    let i: u64 = 0u64
+    while i < on { s.overflow.push(r_stack(src, mut c)); i += 1u64 }
+    let sn: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || sn > 16384u64 { c.bad = true; return s }
+    let j: u64 = 0u64
+    while j < sn { s.support_placed.push(r_pos3(src, mut c)); j += 1u64 }
+    s
+}
+
+/// Writes `ShieldState`.
+pub fn w_shield(mut b: std.bytes.Bytes, s: ShieldState, for_item: bool) {
+    b.push_byte(s.tier)
+    w_i64(mut b, s.energy)
+    w_i32(mut b, s.infuse)
+    b.push_byte(rs_to_u8(s.rs_mode))
+    b.push_byte(shrm_to_u8(s.render_mode))
+    b.push_byte(shtex_to_u8(s.texture))
+    b.push_byte(dmg_to_u8(s.damage_mode))
+    w_bool(mut b, s.block_light)
+    b.push_u32_le(s.color & 0x00FF_FFFFu32)
+    w_bool(mut b, !for_item && s.composed)
+    w_bool(mut b, !for_item && s.active)
+    b.push_byte(s.template_color)
+    w_stack(mut b, s.slot_camo)
+    w_stack(mut b, s.slot_shape)
+    w_stack(mut b, s.slot_shard)
+    w_str(mut b, s.owner_name, MAX_NAME_BYTES)
+    let fn_cnt: u64 = if s.filters.len() > MAX_SHIELD_FILTERS { MAX_SHIELD_FILTERS } else { s.filters.len() }
+    b.push_byte(fn_cnt.to_u8())
+    let i: u64 = 0u64
+    while i < fn_cnt {
+        b.push_byte(sfk_to_u8(s.filters[i].kind))
+        b.push_byte(s.filters[i].action & SHIELD_ACT_MASK)
+        w_str(mut b, s.filters[i].player_name, MAX_NAME_BYTES)
+        i += 1u64
+    }
+    let bn: u64 = if for_item { 0u64 } else if s.blocks.len() > MAX_SHIELD_BLOCKS { MAX_SHIELD_BLOCKS } else { s.blocks.len() }
+    b.push_u32_le(bn.to_u32())
+    let j: u64 = 0u64
+    while j < bn {
+        let rb: RelShieldBlock = s.blocks[j]
+        w_i16(mut b, rb.dx)
+        w_i16(mut b, rb.dy)
+        w_i16(mut b, rb.dz)
+        b.push_byte(rb.template_color)
+        j += 1u64
+    }
+}
+
+/// Reads `ShieldState`.
+pub fn r_shield(src: [u8], mut c: Cur) -> ShieldState {
+    let tier: u8 = r_u8(src, mut c)
+    if tier < 1u8 || tier > 4u8 { c.bad = true; return ShieldState.new(1u8) }
+    let s: ShieldState = ShieldState.new(tier)
+    s.energy = clamp_i64(r_i64(src, mut c), 0i64, CFG_INT_MAX.to_i64() * 6i64)
+    s.infuse = clamp_i32(r_i32(src, mut c), 0i32, MAX_INFUSE)
+    let .Some(rsm) = rs_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    let .Some(rm) = shrm_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    let .Some(tx) = shtex_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    let .Some(dm) = dmg_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    s.rs_mode = rsm
+    s.render_mode = rm
+    s.texture = tx
+    s.damage_mode = dm
+    s.block_light = r_bool(src, mut c)
+    s.color = r_u32(src, mut c) & 0x00FF_FFFFu32
+    s.composed = r_bool(src, mut c)
+    s.active = r_bool(src, mut c)
+    s.template_color = r_u8(src, mut c)
+    s.slot_camo = r_stack(src, mut c)
+    s.slot_shape = r_stack(src, mut c)
+    s.slot_shard = r_stack(src, mut c)
+    s.owner_name = r_str(src, mut c, MAX_NAME_BYTES)
+    let fn_cnt: u64 = r_u8(src, mut c).to_u64()
+    if c.bad || fn_cnt > MAX_SHIELD_FILTERS { c.bad = true; return s }
+    let i: u64 = 0u64
+    while i < fn_cnt {
+        let .Some(fk) = sfk_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+        let act: u8 = r_u8(src, mut c) & SHIELD_ACT_MASK
+        let pn: str = r_str(src, mut c, MAX_NAME_BYTES)
+        s.filters.push(ShieldFilter { kind: fk, action: act, player_name: pn })
+        i += 1u64
+    }
+    let bn: u64 = r_u32(src, mut c).to_u64()
+    if c.bad || bn > MAX_SHIELD_BLOCKS || c.off + bn * 7u64 > src.len() { c.bad = true; return s }
+    let j: u64 = 0u64
+    while j < bn {
+        let dx: i16 = r_i16(src, mut c)
+        let dy: i16 = r_i16(src, mut c)
+        let dz: i16 = r_i16(src, mut c)
+        let tc: u8 = r_u8(src, mut c)
+        s.blocks.push(RelShieldBlock { dx, dy, dz, template_color: tc })
+        j += 1u64
+    }
+    s
+}
+
+/// Writes `ScannerState`.
+pub fn w_scanner(mut b: std.bytes.Bytes, s: ScannerState) {
+    w_i64(mut b, s.energy)
+    w_i32(mut b, s.infuse)
+    w_i32(mut b, s.scan_id)
+    w_pos3(mut b, s.data_dim)
+    w_pos3(mut b, s.data_offset)
+    w_stack(mut b, s.slot_in)
+    w_stack(mut b, s.slot_out)
+    w_stack(mut b, s.slot_filter)
+    w_stack(mut b, s.slot_modifier)
+}
+
+/// Reads `ScannerState`.
+pub fn r_scanner(src: [u8], mut c: Cur) -> ScannerState {
+    let s: ScannerState = ScannerState.new()
+    s.energy = clamp_i64(r_i64(src, mut c), 0i64, CFG_INT_MAX.to_i64())
+    s.infuse = clamp_i32(r_i32(src, mut c), 0i32, MAX_INFUSE)
+    s.scan_id = clamp_i32(r_i32(src, mut c), 0i32, CFG_INT_MAX)
+    s.data_dim = clamp_shape_dim(r_pos3(src, mut c), 512i32)
+    s.data_offset = clamp_shape_offset(r_pos3(src, mut c), 4096i32)
+    s.slot_in = r_stack(src, mut c)
+    s.slot_out = r_stack(src, mut c)
+    s.slot_filter = r_stack(src, mut c)
+    s.slot_modifier = r_stack(src, mut c)
+    s
+}
+
+/// Writes `ComposerState`.
+pub fn w_composer(mut b: std.bytes.Bytes, s: ComposerState) {
+    w_stack(mut b, s.slot_out)
+    let i: u64 = 0u64
+    while i < COMPOSER_SLOTS {
+        if i < s.cards.len() { w_stack(mut b, s.cards[i]) } else { b.push_u64_le(0u64) }
+        b.push_u64_le(s.ghosts[i])
+        b.push_byte(op_to_u8(s.modifiers[i].op))
+        w_bool(mut b, s.modifiers[i].flip_y)
+        b.push_byte(srot_to_u8(s.modifiers[i].rot))
+        i += 1u64
+    }
+}
+
+/// Reads `ComposerState`.
+pub fn r_composer(src: [u8], mut c: Cur) -> ComposerState {
+    let s: ComposerState = ComposerState.new()
+    s.slot_out = r_stack(src, mut c)
+    let i: u64 = 0u64
+    while i < COMPOSER_SLOTS {
+        s.cards[i] = r_stack(src, mut c)
+        s.ghosts[i] = r_u64(src, mut c)
+        let .Some(op) = op_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+        let fl: bool = r_bool(src, mut c)
+        let .Some(rt) = srot_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+        s.modifiers[i] = ShapeModifier { op, flip_y: fl, rot: rt }
+        i += 1u64
+    }
+    s
+}
+
+/// Writes `ProjectorState`.
+pub fn w_projector(mut b: std.bytes.Bytes, s: ProjectorState) {
+    w_i64(mut b, s.energy)
+    w_i32(mut b, s.infuse)
+    b.push_byte(rs_to_u8(s.rs_mode))
+    w_stack(mut b, s.slot_card)
+    w_i32(mut b, s.scale_int)
+    w_i32(mut b, s.offset_int)
+    w_i32(mut b, s.angle_int)
+    b.push_byte(pack_projector_flags(s))
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b.push_byte(pop_to_u8(s.ops[i].op_on))
+        w_i32(mut b, s.ops[i].val_on)
+        b.push_byte(pop_to_u8(s.ops[i].op_off))
+        w_i32(mut b, s.ops[i].val_off)
+        i += 1u64
+    }
+}
+
+/// Reads `ProjectorState`.
+pub fn r_projector(src: [u8], mut c: Cur) -> ProjectorState {
+    let s: ProjectorState = ProjectorState.new()
+    s.energy = clamp_i64(r_i64(src, mut c), 0i64, CFG_INT_MAX.to_i64())
+    s.infuse = clamp_i32(r_i32(src, mut c), 0i32, MAX_INFUSE)
+    let .Some(rsm) = rs_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    s.rs_mode = rsm
+    s.slot_card = r_stack(src, mut c)
+    s.scale_int = clamp_i32(r_i32(src, mut c), 1i32, 100i32)
+    s.offset_int = clamp_i32(r_i32(src, mut c), 0i32, 500i32)
+    s.angle_int = clamp_i32(r_i32(src, mut c), 0i32, 359i32)
+    let fl: u8 = r_u8(src, mut c)
+    s.auto_rotate = (fl & 1u8) != 0u8
+    s.scanline = (fl & 2u8) != 0u8
+    s.sound = (fl & 4u8) != 0u8
+    s.grayscale = (fl & 8u8) != 0u8
+    s.render_models = (fl & 16u8) != 0u8
+    s.projecting = (fl & 32u8) != 0u8
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let .Some(on) = pop_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+        let von: i32 = r_i32(src, mut c)
+        let .Some(off) = pop_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+        let voff: i32 = r_i32(src, mut c)
+        s.ops[i] = ProjectorSideOp { op_on: on, val_on: von, op_off: off, val_off: voff }
+        i += 1u64
+    }
+    s
+}
+
+/// Writes `MoverState`.
+pub fn w_mover(mut b: std.bytes.Bytes, s: MoverState, for_item: bool) {
+    w_str(mut b, s.name, MAX_NAME_BYTES)
+    w_stack(mut b, s.slot_card)
+    w_pos3(mut b, s.offset)
+    w_bool(mut b, !for_item && s.has_controller)
+    w_pos3(mut b, s.controller)
+    b.push_byte(if for_item { 0u8 } else { s.conn_mask & 0x3Fu8 })
+    let i: u64 = 0u64
+    while i < 6u64 { w_pos3(mut b, s.conns[i]); i += 1u64 }
+    let pn: u64 = if for_item { 0u64 } else if s.parked_blocks.len() > 4096u64 { 4096u64 } else { s.parked_blocks.len() }
+    b.push_u16_le(pn.to_u16())
+    let j: u64 = 0u64
+    while j < pn { w_pos3(mut b, s.parked_blocks[j]); j += 1u64 }
+}
+
+/// Reads `MoverState`.
+pub fn r_mover(src: [u8], mut c: Cur) -> MoverState {
+    let s: MoverState = MoverState.new()
+    s.name = r_str(src, mut c, MAX_NAME_BYTES)
+    s.slot_card = r_stack(src, mut c)
+    s.offset = clamp_shape_offset(r_pos3(src, mut c), 64i32)
+    s.has_controller = r_bool(src, mut c)
+    s.controller = r_pos3(src, mut c)
+    s.conn_mask = r_u8(src, mut c) & 0x3Fu8
+    let i: u64 = 0u64
+    while i < 6u64 { s.conns[i] = r_pos3(src, mut c); i += 1u64 }
+    let pn: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || pn > 4096u64 { c.bad = true; return s }
+    let j: u64 = 0u64
+    while j < pn { s.parked_blocks.push(r_pos3(src, mut c)); j += 1u64 }
+    s
+}
+
+/// Writes `MoverCtrlState`.
+pub fn w_mover_ctrl(mut b: std.bytes.Bytes, s: MoverCtrlState, for_item: bool) {
+    w_i64(mut b, s.energy)
+    w_i32(mut b, s.infuse)
+    let nn: u64 = if for_item { 0u64 } else if s.nodes.len() > 256u64 { 256u64 } else { s.nodes.len() }
+    b.push_u16_le(nn.to_u16())
+    let i: u64 = 0u64
+    while i < nn { w_pos3(mut b, s.nodes[i]); i += 1u64 }
+}
+
+/// Reads `MoverCtrlState`.
+pub fn r_mover_ctrl(src: [u8], mut c: Cur) -> MoverCtrlState {
+    let s: MoverCtrlState = MoverCtrlState.new()
+    s.energy = clamp_i64(r_i64(src, mut c), 0i64, CFG_INT_MAX.to_i64())
+    s.infuse = clamp_i32(r_i32(src, mut c), 0i32, MAX_INFUSE)
+    let nn: u64 = r_u16(src, mut c).to_u64()
+    if c.bad || nn > 256u64 { c.bad = true; return s }
+    let i: u64 = 0u64
+    while i < nn { s.nodes.push(r_pos3(src, mut c)); i += 1u64 }
+    s
+}
+
+/// Writes `VehicleBuilderState`.
+pub fn w_vehicle_builder(mut b: std.bytes.Bytes, s: VehicleBuilderState) {
+    w_stack(mut b, s.slot_space)
+    w_stack(mut b, s.slot_vehicle)
+    w_str(mut b, s.vehicle_name, MAX_NAME_BYTES)
+    b.push_byte(rot_to_u8(s.rotate))
+}
+
+/// Reads `VehicleBuilderState`.
+pub fn r_vehicle_builder(src: [u8], mut c: Cur) -> VehicleBuilderState {
+    let s: VehicleBuilderState = VehicleBuilderState.new()
+    s.slot_space = r_stack(src, mut c)
+    s.slot_vehicle = r_stack(src, mut c)
+    s.vehicle_name = r_str(src, mut c, MAX_NAME_BYTES)
+    let .Some(rm) = rot_from_u8(r_u8(src, mut c)) else { c.bad = true; return s }
+    s.rotate = rm
+    s
+}
+
+// --- `RFTW` v1 world save blob ---
+
+/// Encodes `WorldData` into a checksummed `RFTW` v1 byte blob.
+pub fn encode_world_data(w: WorldData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_u32_le(MAGIC_WORLD)
+    b.push_u32_le(VER_WORLD)
+    w_i32(mut b, w.next_channel)
+    w_i32(mut b, w.next_scan_id)
+
+    // Chambers
+    let ck: [i32] = w.chambers.keys_view()
+    b.push_u32_le(ck.len().to_u32())
+    let i: u64 = 0u64
+    while i < ck.len() {
+        let ch: ChamberChannel = w.chambers.lookup(ck[i]) ?? ChamberChannel { channel: ck[i], dim: 0i32, min_c: pos3(0i32,0i32,0i32), max_c: pos3(0i32,0i32,0i32), valid: false }
+        w_i32(mut b, ch.channel); w_i32(mut b, ch.dim); w_pos3(mut b, ch.min_c); w_pos3(mut b, ch.max_c); w_bool(mut b, ch.valid)
+        i += 1u64
+    }
+    // Scans
+    let sk: [i32] = w.scans.keys_view()
+    b.push_u32_le(sk.len().to_u32())
+    i = 0u64
+    while i < sk.len() {
+        if w.scans.get_view(sk[i]) is .Some(sc) {
+            w_i32(mut b, sc.scan_id)
+            b.push_u32_le(sc.dirty_counter)
+            w_pos3(mut b, sc.dim)
+            let pn: u64 = if sc.palette.len() > 254u64 { 254u64 } else { sc.palette.len() }
+            b.push_byte(pn.to_u8())
+            let p: u64 = 0u64
+            while p < pn { w_str(mut b, sc.palette[p], 256u64); p += 1u64 }
+            w_bytes(mut b, sc.rle.view_of())
+        }
+        i += 1u64
+    }
+    // Builders
+    let bk: [DimPos] = w.builders.keys_view()
+    b.push_u32_le(bk.len().to_u32())
+    i = 0u64
+    while i < bk.len() {
+        if w.builders.get_view(bk[i]) is .Some(s) { w_dpos(mut b, bk[i]); w_builder(mut b, s, false) }
+        i += 1u64
+    }
+    // Chamber controllers
+    let cck: [DimPos] = w.chamber_ctrls.keys_view()
+    b.push_u32_le(cck.len().to_u32())
+    i = 0u64
+    while i < cck.len() {
+        if w.chamber_ctrls.lookup(cck[i]) is .Some(s) {
+            w_dpos(mut b, cck[i]); w_i32(mut b, s.channel); w_bool(mut b, s.valid); w_pos3(mut b, s.min_c); w_pos3(mut b, s.max_c)
+        }
+        i += 1u64
+    }
+    // Shields
+    let shk: [DimPos] = w.shields.keys_view()
+    b.push_u32_le(shk.len().to_u32())
+    i = 0u64
+    while i < shk.len() {
+        if w.shields.get_view(shk[i]) is .Some(s) { w_dpos(mut b, shk[i]); w_shield(mut b, s, false) }
+        i += 1u64
+    }
+    // Scanners
+    let sck: [DimPos] = w.scanners.keys_view()
+    b.push_u32_le(sck.len().to_u32())
+    i = 0u64
+    while i < sck.len() {
+        if w.scanners.get_view(sck[i]) is .Some(s) { w_dpos(mut b, sck[i]); w_scanner(mut b, s) }
+        i += 1u64
+    }
+    // Composers
+    let cpk: [DimPos] = w.composers.keys_view()
+    b.push_u32_le(cpk.len().to_u32())
+    i = 0u64
+    while i < cpk.len() {
+        if w.composers.get_view(cpk[i]) is .Some(s) { w_dpos(mut b, cpk[i]); w_composer(mut b, s) }
+        i += 1u64
+    }
+    // Projectors
+    let prk: [DimPos] = w.projectors.keys_view()
+    b.push_u32_le(prk.len().to_u32())
+    i = 0u64
+    while i < prk.len() {
+        if w.projectors.get_view(prk[i]) is .Some(s) { w_dpos(mut b, prk[i]); w_projector(mut b, s) }
+        i += 1u64
+    }
+    // Movers
+    let mvk: [DimPos] = w.movers.keys_view()
+    b.push_u32_le(mvk.len().to_u32())
+    i = 0u64
+    while i < mvk.len() {
+        if w.movers.get_view(mvk[i]) is .Some(s) { w_dpos(mut b, mvk[i]); w_mover(mut b, s, false) }
+        i += 1u64
+    }
+    // Mover controllers
+    let mck: [DimPos] = w.mover_ctrls.keys_view()
+    b.push_u32_le(mck.len().to_u32())
+    i = 0u64
+    while i < mck.len() {
+        if w.mover_ctrls.get_view(mck[i]) is .Some(s) { w_dpos(mut b, mck[i]); w_mover_ctrl(mut b, s, false) }
+        i += 1u64
+    }
+    // Vehicle builders
+    let vbk: [DimPos] = w.vehicle_builders.keys_view()
+    b.push_u32_le(vbk.len().to_u32())
+    i = 0u64
+    while i < vbk.len() {
+        if w.vehicle_builders.get_view(vbk[i]) is .Some(s) { w_dpos(mut b, vbk[i]); w_vehicle_builder(mut b, s) }
+        i += 1u64
+    }
+
+    let csum: u64 = std.hash.xxh64(b.view_of(), 0x5246_5442u64)
+    b.push_u64_le(csum)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and validates a checksummed `RFTW` v1 world save blob. Returns `.None` on any corruption.
+pub fn decode_world_data(raw: [u8]) -> Option<WorldData> {
+    if raw.len() < 24u64 || raw.len() > MAX_WORLD_SAVE_BYTES { return .None }
+    let body_len: u64 = raw.len() - 8u64
+    let body: [u8] = raw[0u64..body_len]
+    let want_sum: u64 = wire.get_u64_le(raw, body_len)
+    let got_sum: u64 = std.hash.xxh64(body, 0x5246_5442u64)
+    if got_sum != want_sum { return .None }
+
+    let c: Cur = Cur.new()
+    if r_u32(body, mut c) != MAGIC_WORLD || r_u32(body, mut c) != VER_WORLD { return .None }
+    let w: WorldData = WorldData.new()
+    w.next_channel = clamp_i32(r_i32(body, mut c), 0i32, CFG_INT_MAX)
+    w.next_scan_id = clamp_i32(r_i32(body, mut c), 1i32, CFG_INT_MAX)
+
+    let n: u32 = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    let i: u32 = 0u32
+    while i < n {
+        let ch: i32 = r_i32(body, mut c)
+        let dm: i32 = r_i32(body, mut c)
+        let mn: Pos3 = r_pos3(body, mut c)
+        let mx: Pos3 = r_pos3(body, mut c)
+        let vl: bool = r_bool(body, mut c)
+        if c.bad { return .None }
+        w.chambers.insert(ch, ChamberChannel { channel: ch, dim: dm, min_c: mn, max_c: mx, valid: vl })
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > 1024u32 { return .None }
+    i = 0u32
+    while i < n {
+        let sid: i32 = r_i32(body, mut c)
+        let dc: u32 = r_u32(body, mut c)
+        let dm: Pos3 = clamp_shape_dim(r_pos3(body, mut c), 512i32)
+        let pn: u64 = r_u8(body, mut c).to_u64()
+        if c.bad || pn > 254u64 { return .None }
+        let pal: Vec<str> = Vec.with_capacity<str>(pn)
+        let p: u64 = 0u64
+        while p < pn { pal.push(r_str(body, mut c, 256u64)); p += 1u64 }
+        let rle: Vec<u8> = r_bytes(body, mut c, MAX_SCAN_RLE_BYTES)
+        if c.bad { return .None }
+        w.scans.insert(sid, ScanData { scan_id: sid, dirty_counter: dc, dim: dm, palette: move pal, rle: move rle })
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: BuilderState = r_builder(body, mut c)
+        if c.bad { return .None }
+        w.builders.insert(dp, move s)
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let ch: i32 = r_i32(body, mut c)
+        let vl: bool = r_bool(body, mut c)
+        let mn: Pos3 = r_pos3(body, mut c)
+        let mx: Pos3 = r_pos3(body, mut c)
+        if c.bad { return .None }
+        w.chamber_ctrls.insert(dp, ChamberCtrlState { channel: ch, valid: vl, min_c: mn, max_c: mx })
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: ShieldState = r_shield(body, mut c)
+        if c.bad { return .None }
+        if s.active {
+            let j: u64 = 0u64
+            while j < s.blocks.len() {
+                let rb: RelShieldBlock = s.blocks[j]
+                w.shield_owner.insert(dp.offset(rb.dx.to_i32(), rb.dy.to_i32(), rb.dz.to_i32()), dp)
+                j += 1u64
+            }
+        }
+        w.shields.insert(dp, move s)
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: ScannerState = r_scanner(body, mut c)
+        if c.bad { return .None }
+        w.scanners.insert(dp, move s)
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: ComposerState = r_composer(body, mut c)
+        if c.bad { return .None }
+        w.composers.insert(dp, move s)
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: ProjectorState = r_projector(body, mut c)
+        if c.bad { return .None }
+        w.projectors.insert(dp, move s)
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: MoverState = r_mover(body, mut c)
+        if c.bad { return .None }
+        let j: u64 = 0u64
+        while j < s.parked_blocks.len() {
+            let pb: Pos3 = s.parked_blocks[j]
+            w.mover_owner.insert(dpos(dp.dim, pb.x, pb.y, pb.z), dp)
+            j += 1u64
+        }
+        w.movers.insert(dp, move s)
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: MoverCtrlState = r_mover_ctrl(body, mut c)
+        if c.bad { return .None }
+        w.mover_ctrls.insert(dp, move s)
+        i += 1u32
+    }
+
+    n = r_u32(body, mut c)
+    if c.bad || n > MAX_SAVED_MACHINES { return .None }
+    i = 0u32
+    while i < n {
+        let dp: DimPos = r_dpos(body, mut c)
+        let s: VehicleBuilderState = r_vehicle_builder(body, mut c)
+        if c.bad { return .None }
+        w.vehicle_builders.insert(dp, move s)
+        i += 1u32
+    }
+
+    if c.bad || c.off != body_len { return .None }
+    .Some(move w)
+}
+
+// --- Network packet opcodes ---
+
+/// C2S: close currently open mod screen (refunds carried cursor).
+pub const C2S_CLOSE_SCREEN: u8 = 1u8
+/// C2S: container slot click `(is_player: u8, slot: u8, click_kind: u8, arg: u8)`.
+pub const C2S_SLOT_CLICK: u8 = 2u8
+/// C2S: Builder setting update `(field: u8, val: u8)`.
+pub const C2S_BUILDER_SET: u8 = 3u8
+/// C2S: Builder open Shape Card GUI from `SLOT_TAB`.
+pub const C2S_BUILDER_OPEN_CARD: u8 = 4u8
+/// C2S: Shape Card update `(ShapeCardData)`.
+pub const C2S_SHAPE_CARD_SET: u8 = 5u8
+/// C2S: Return from Shape Card GUI back to Builder GUI.
+pub const C2S_CARD_BACK_BUILDER: u8 = 6u8
+/// C2S: Space Chamber Controller `Create Chamber`.
+pub const C2S_CHAMBER_CREATE: u8 = 7u8
+/// C2S: Shield setting/action `(op: u8, val: u32)`.
+pub const C2S_SHIELD_SET: u8 = 8u8
+/// C2S: Shield filter op `(op: u8 [0=add,1=del,2=up,3=down], idx: u8, kind: u8, act: u8, name: str)`.
+pub const C2S_SHIELD_FILTER: u8 = 9u8
+/// C2S: Scanner action `(op: u8 [0=scan,1=offset,2=dim], x: i32, y: i32, z: i32)`.
+pub const C2S_SCANNER_ACT: u8 = 10u8
+/// C2S: Composer modifier/ghost update `(row: u8, op: u8, flip: bool, rot: u8)`.
+pub const C2S_COMPOSER_MOD: u8 = 11u8
+/// C2S: Projector settings `(rs: u8, scale: i32, off: i32, angle: i32, flags: u8)`.
+pub const C2S_PROJECTOR_SET: u8 = 12u8
+/// C2S: Projector side RS op `(side: u8, op_on: u8, val_on: i32, op_off: u8, val_off: i32)`.
+pub const C2S_PROJECTOR_OP: u8 = 13u8
+/// C2S: Mover rename `(name: str)`.
+pub const C2S_MOVER_NAME: u8 = 14u8
+/// C2S: Mover Controller action `(op: u8 [0=scan,1=move,2=offset], pos: Pos3, off: Pos3, vehicle: str)`.
+pub const C2S_MOVER_CTRL_ACT: u8 = 15u8
+/// C2S: Vehicle Builder action `(op: u8 [0=set,1=create], rot: u8, name: str)`.
+pub const C2S_VEHICLE_BUILDER_ACT: u8 = 16u8
+/// C2S: Filter Module toggle/clear `(op: u8 [0=flags,1=clear,2=clear_slot], val: u8)`.
+pub const C2S_FILTER_ACT: u8 = 17u8
+/// C2S: Unmount moving Mover vehicle (keybind `\`).
+pub const C2S_UNMOUNT: u8 = 18u8
+/// C2S: Admin/singleplayer config sync `(free_energy: bool, ...)` (requires `perm_level >= 2` or singleplayer).
+pub const C2S_CONFIG_SYNC: u8 = 19u8
+/// C2S: Handheld Vehicle Control Module dispatch `(dest_pos: Pos3)`.
+pub const C2S_VEH_MOD_MOVE: u8 = 20u8
+
+/// Slot click kind: left click (pickup/place/swap).
+pub const CLICK_LEFT: u8 = 0u8
+/// Slot click kind: right click (split half / place one).
+pub const CLICK_RIGHT: u8 = 1u8
+/// Slot click kind: shift-click quick move.
+pub const CLICK_QUICK: u8 = 2u8
+/// Slot click kind: double-click gather matching.
+pub const CLICK_GATHER: u8 = 3u8
+/// Slot click kind: hotbar number-key swap (`arg = 0..=8`).
+pub const CLICK_HOTBAR: u8 = 4u8
+/// Slot click kind: drop (`arg = 0` single, `1` full stack).
+pub const CLICK_DROP: u8 = 5u8
+
+/// S2C: force-close open mod screen.
+pub const S2C_CLOSE_SCREEN: u8 = 1u8
+/// S2C: open/refresh Builder GUI.
+pub const S2C_GUI_BUILDER: u8 = 2u8
+/// S2C: open/refresh Shape Card GUI.
+pub const S2C_GUI_SHAPE_CARD: u8 = 3u8
+/// S2C: open/refresh Space Chamber Details GUI.
+pub const S2C_GUI_CHAMBER_DETAILS: u8 = 4u8
+/// S2C: open/refresh Space Chamber Controller GUI.
+pub const S2C_GUI_CHAMBER_CTRL: u8 = 5u8
+/// S2C: open/refresh Shield Projector GUI.
+pub const S2C_GUI_SHIELD: u8 = 6u8
+/// S2C: open/refresh Scanner GUI.
+pub const S2C_GUI_SCANNER: u8 = 7u8
+/// S2C: open/refresh Composer GUI.
+pub const S2C_GUI_COMPOSER: u8 = 8u8
+/// S2C: open/refresh Projector GUI.
+pub const S2C_GUI_PROJECTOR: u8 = 9u8
+/// S2C: open/refresh Mover GUI.
+pub const S2C_GUI_MOVER: u8 = 10u8
+/// S2C: open/refresh Mover Controller GUI.
+pub const S2C_GUI_MOVER_CTRL: u8 = 11u8
+/// S2C: open/refresh Vehicle Builder GUI.
+pub const S2C_GUI_VEHICLE_BUILDER: u8 = 12u8
+/// S2C: open/refresh Filter Module GUI.
+pub const S2C_GUI_FILTER: u8 = 13u8
+/// S2C: open/refresh Handheld Vehicle Module GUI.
+pub const S2C_GUI_VEH_MOD: u8 = 14u8
+/// S2C: upsert/remove Builder 3D visual.
+pub const S2C_VIS_BUILDER: u8 = 20u8
+/// S2C: upsert/remove Shield mimic 3D visual.
+pub const S2C_VIS_SHIELD: u8 = 21u8
+/// S2C: upsert/remove Projector hologram 3D visual.
+pub const S2C_VIS_PROJECTOR: u8 = 22u8
+/// S2C: upsert/remove Mover vehicle 3D visual.
+pub const S2C_VIS_MOVER: u8 = 23u8
+/// S2C: clear all cached 3D visuals (before full resync).
+pub const S2C_VIS_CLEAR: u8 = 24u8
+/// S2C: compact config snapshot (`free_energy`, key caps).
+pub const S2C_CONFIG: u8 = 25u8
+
+/// Sends a raw C2S byte buffer to the server.
+pub fn send_c2s_bytes(b: std.bytes.Bytes) -> bool needs { marrow.Net } {
+    marrow.Net.send_server(net_ch_c2s(), b.view_of())
+}
+
+/// Sends a raw S2C byte buffer to `player_id`.
+pub fn send_s2c_bytes(player_id: u32, b: std.bytes.Bytes) -> bool needs { marrow.Net } {
+    if player_id == 0u32 { return false }
+    marrow.Net.send_player(player_id, net_ch_s2c(), b.view_of())
+}
+
+/// Rate-limits C2S packets to `120` per `20` ticks per player.
+@budget(max_heap_allocs: 0)
+pub fn rate_allow(mut rb: RateBucket, tick: u64) -> bool {
+    if tick < rb.window_tick || tick - rb.window_tick >= 20u64 {
+        rb.window_tick = tick
+        rb.count = 1u32
+        return true
+    }
+    if rb.count >= 120u32 { return false }
+    rb.count += 1u32
+    true
+}
+
+/// Formats a 24-bit RGB integer as a 6-character uppercase hex string (e.g. `"96FFC8"`).
+pub fn rgb_to_hex6(rgb: u32) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64)
+    let shift: i32 = 20i32
+    while shift >= 0i32 {
+        let nib: u64 = ((rgb >> shift.to_u32()) & 0xFu32).to_u64()
+        b.push_byte(digits.byte(nib))
+        shift -= 4i32
+    }
+    b.to_str() ?? "96FFC8"
+}
+
+/// Parses a 6-character hex RGB string (optional leading `#`).
+pub fn parse_hex6(raw: str) -> Option<u32> {
+    let s: str = raw.trim()
+    let start: u64 = if s.len() == 7u64 && s.byte(0u64) == 35u8 { 1u64 } else { 0u64 }
+    if s.len() - start != 6u64 { return .None }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        let d: u32 = if ch >= 48u8 && ch <= 57u8 {
+            (ch - 48u8).to_u32()
+        } else if ch >= 65u8 && ch <= 70u8 {
+            (ch - 55u8).to_u32()
+        } else if ch >= 97u8 && ch <= 102u8 {
+            (ch - 87u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+        i += 1u64
+    }
+    .Some(acc)
+}

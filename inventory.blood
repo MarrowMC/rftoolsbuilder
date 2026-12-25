@@ -1,0 +1,1122 @@
+namespace rftoolsbuilder
+
+// Block/item catalog helpers, world-bounds & permission guards, `SavedStack` <->
+// live `StackHandle` conversion, `FilterData` matching, `PortBus` (item + fluid +
+// energy) + vanilla `storage_transfer_ex` with strict simulate-then-commit
+// conservation, and the server-authoritative GUI slot-click engine.
+
+/// Maximum entries retained in `BlockCatalog` state caches.
+priv const MAX_CAT_ENTRIES: u64 = 4096u64
+/// Maximum slots scanned on an adjacent `PortBus` or vanilla container.
+priv const MAX_SCAN_SLOTS: u32 = 256u32
+
+// --- Chat & player helpers ---
+
+/// Sends a plain system chat message to `player_id`.
+pub fn send_msg(player_id: u32, text: str) needs { marrow.WorldWrite } {
+    if player_id == 0u32 { return }
+    let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_SYSTEM, text)
+}
+
+/// Sends a short actionbar message to `player_id`.
+pub fn send_actionbar(player_id: u32, text: str) needs { marrow.WorldWrite } {
+    if player_id == 0u32 { return }
+    let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_ACTIONBAR, text)
+}
+
+/// Returns `true` when `player_id` is alive, in `pos.dim`, and within `MAX_REACH_SQ` of `pos`.
+pub fn player_can_reach(player_id: u32, pos: DimPos) -> bool needs { marrow.WorldRead } {
+    if player_id == 0u32 { return false }
+    if marrow.WorldRead.player_dim(player_id) != pos.dim { return false }
+    if marrow.WorldRead.player_vitals(player_id) is .Some(v) {
+        if !(v.health > 0.0f32) { return false }
+    }
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    let dx: f64 = pp.x - (pos.x.to_f64() + 0.5f64)
+    let dy: f64 = (pp.y + 1.0f64) - (pos.y.to_f64() + 0.5f64)
+    let dz: f64 = pp.z - (pos.z.to_f64() + 0.5f64)
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    d2 <= MAX_REACH_SQ
+}
+
+/// Resolves an online player ID by exact username (`0` if offline).
+pub fn find_online_player_by_name(name: str) -> u32 needs { marrow.WorldRead } {
+    if name.is_empty() { return 0u32 }
+    let buf: [u32; 64] = [0u32; 64]
+    let n: u32 = marrow.WorldRead.player_list(mut buf)
+    let lim: u64 = if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+    let i: u64 = 0u64
+    while i < lim {
+        if buf[i] != 0u32 && marrow.WorldRead.player_name(buf[i]) == name {
+            return buf[i]
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Returns `true` when `player_id` is currently in Creative mode.
+pub fn player_is_creative(player_id: u32) -> bool needs { marrow.WorldRead } {
+    if player_id == 0u32 { return false }
+    match marrow.WorldRead.player_vitals(player_id) {
+        .Some(v) => v.game_mode == marrow.GAME_MODE_CREATIVE,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `pos` lies inside dimension build height and `world_border`.
+pub fn in_world_bounds(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.world_info(dim) is .Some(wi) {
+        if y < wi.min_y || y >= wi.min_y + wi.height { return false }
+    } else {
+        if y < -64i32 || y >= 320i32 { return false }
+    }
+    if marrow.WorldRead.world_border(dim) is .Some(wb) {
+        if wb.size > 0.0f64 {
+            let fx: f64 = x.to_f64() + 0.5f64
+            let fz: f64 = z.to_f64() + 0.5f64
+            if fx < wb.min_x || fx >= wb.max_x || fz < wb.min_z || fz >= wb.max_z {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when `item_hash` is a wrench (`smartwrench` or `#c:tools/wrench`).
+pub fn is_wrench_live(item_hash: u64) -> bool needs { marrow.Data } {
+    if item_hash == 0u64 { return false }
+    if is_smart_wrench_hash(item_hash) { return true }
+    marrow.Data.tag_has(id_hash(TAG_WRENCH), resource.key_from_bits(item_hash))
+}
+
+// --- BlockCatalog helpers ---
+
+/// Returns the canonical `BlockState` name for `state_id` (cached).
+pub fn cat_state_name(mut cat: BlockCatalog, state_id: u32) -> str needs { marrow.WorldRead } {
+    if state_id == 0u32 { return "minecraft:air" }
+    if cat.state_names.get_view(state_id) is .Some(s) { return s.to_owned() }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state_id, mut buf)
+    if n <= 0i64 { return "" }
+    let need: u64 = n.to_u64()
+    let name: str = if need <= 256u64 {
+        std.text.from_utf8_slice(buf[0u64..need]) ?? ""
+    } else if need <= 2048u64 {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let n2: i64 = marrow.WorldRead.block_state_name(state_id, mut big.view_of_mut())
+        if n2 != n { "" } else { std.text.from_utf8_slice(big.view_of()) ?? "" }
+    } else {
+        ""
+    }
+    if !name.is_empty() && cat.state_names.len() < MAX_CAT_ENTRIES {
+        cat.state_names.insert(state_id, name.clone())
+        let base: str = state_base_name(name)
+        cat.state_base_hash.insert(state_id, id_hash(base))
+    }
+    name
+}
+
+/// Returns the base block `xxh64("ns:path", 0)` for `state_id` (cached).
+pub fn cat_base_hash(mut cat: BlockCatalog, state_id: u32) -> u64 needs { marrow.WorldRead } {
+    if state_id == 0u32 { return id_hash("minecraft:air") }
+    if cat.state_base_hash.lookup(state_id) is .Some(h) { return h }
+    let nm: str = cat_state_name(mut cat, state_id)
+    if nm.is_empty() { return 0u64 }
+    let h: u64 = id_hash(state_base_name(nm))
+    if cat.state_base_hash.len() < MAX_CAT_ENTRIES {
+        cat.state_base_hash.insert(state_id, h)
+    }
+    h
+}
+
+/// Resolves a canonical `BlockState` name to `state_id` (cached).
+pub fn cat_state_id(mut cat: BlockCatalog, name: str) -> Option<u32> needs { marrow.WorldRead } {
+    if name.is_empty() { return .None }
+    if cat.name_to_id.lookup(name) is .Some(id) { return .Some(id) }
+    let res: Option<u32> = marrow.WorldRead.block_state_id(name)
+    if res is .Some(id) {
+        if cat.name_to_id.len() < MAX_CAT_ENTRIES {
+            cat.name_to_id.insert(name.clone(), id)
+        }
+    }
+    res
+}
+
+/// Queries `BlockFacts` for a single `state_id`.
+pub fn get_block_facts(state_id: u32) -> marrow.BlockFacts needs { marrow.WorldRead } {
+    if state_id == 0u32 {
+        let f: marrow.BlockFacts = marrow.block_facts_empty()
+        f.flags = marrow.BLOCK_AIR | marrow.BLOCK_REPLACEABLE
+        return f
+    }
+    let inp: [u32; 1] = [state_id]
+    let out: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let _ = marrow.WorldRead.block_facts(inp, mut out)
+    out[0u64]
+}
+
+/// Returns `true` when `state_id` is air (`0` or `BLOCK_AIR`).
+pub fn is_air_state(state_id: u32) -> bool needs { marrow.WorldRead } {
+    if state_id == 0u32 { return true }
+    let f: marrow.BlockFacts = get_block_facts(state_id)
+    (f.flags & marrow.BLOCK_AIR) != 0u32
+}
+
+/// Packs a `state_id` into a voxel color tag (low alpha byte `0x00`) so the server never calls
+/// client-only `WorldRead.block_appearance`; the client resolves it via `resolve_voxel_color`.
+@budget(max_heap_allocs: 0)
+pub fn pack_voxel_sid(state_id: u32) -> u32 {
+    if state_id == 0u32 || state_id > 0x00FF_FFFFu32 { 0x66B8_FFFFu32 } else { state_id << 8u32 }
+}
+
+/// Resolves a packed voxel color on the **client** (literal `0xRRGGBBFF` if alpha != 0, else `state_id` lookup).
+pub fn resolve_voxel_color(mut cat: BlockCatalog, raw: u32) -> u32 needs { marrow.WorldRead } {
+    if (raw & 0xFFu32) != 0u32 { return raw }
+    let sid: u32 = raw >> 8u32
+    if sid == 0u32 { return 0x66B8_FFFFu32 }
+    cat_state_color(mut cat, sid)
+}
+
+/// Returns a representative `0xRRGGBBFF` color for `state_id` (from client-only `WorldRead.block_appearance`, cached).
+/// Must ONLY be called from client hooks.
+pub fn cat_state_color(mut cat: BlockCatalog, state_id: u32) -> u32 needs { marrow.WorldRead } {
+    if state_id == 0u32 { return 0x66B8_FFFFu32 }
+    if cat.state_colors.lookup(state_id) is .Some(c) { return c }
+    let inp: [u32; 1] = [state_id]
+    let out: [marrow.BlockAppearance; 1] = [marrow.block_appearance_empty()]
+    let n: u32 = marrow.WorldRead.block_appearance(inp, mut out)
+    let col: u32 = 0u32
+    if n > 0u32 {
+        // Prefer UP face (1), then NORTH (2), then first non-transparent face.
+        let order: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 5u64, 0u64]
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let fc: u32 = out[0u64].face_rgba[order[i]]
+            if (fc & 0xFFu32) > 16u32 { col = fc | 0xFFu32; break }
+            i += 1u64
+        }
+    }
+    if col == 0u32 {
+        // Deterministic muted tint from state_id when running on a headless/unbaked state.
+        let h: u64 = cat_base_hash(mut cat, state_id)
+        let r: u32 = 96u32 + ((h & 0x7Fu64).to_u32())
+        let g: u32 = 96u32 + (((h >> 8u64) & 0x7Fu64).to_u32())
+        let b: u32 = 96u32 + (((h >> 16u64) & 0x7Fu64).to_u32())
+        col = (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xFFu32
+    }
+    if cat.state_colors.len() < MAX_CAT_ENTRIES {
+        cat.state_colors.insert(state_id, col)
+    }
+    col
+}
+
+/// Reads the `facing` property of `state_id` as canonical face `0..=5` (defaults to `2` = NORTH).
+pub fn read_facing_prop(state_id: u32) -> u8 needs { marrow.WorldRead } {
+    let buf: [u8; 16] = [0u8; 16]
+    let n: i32 = marrow.WorldRead.block_state_prop(state_id, "facing", mut buf)
+    if n <= 0i32 || n > 16i32 { return 2u8 }
+    let s: str = std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+    if s == "down" { 0u8 }
+    else if s == "up" { 1u8 }
+    else if s == "north" { 2u8 }
+    else if s == "south" { 3u8 }
+    else if s == "west" { 4u8 }
+    else if s == "east" { 5u8 }
+    else { 2u8 }
+}
+
+/// Lazily seeds `cat.item_names` from `Data.registry_ids("minecraft:item")`.
+pub fn cat_seed_items(mut cat: BlockCatalog) needs { marrow.Data } {
+    if cat.items_seeded { return }
+    cat.items_seeded = true
+    let rh: u64 = id_hash("minecraft:item")
+    let probe: [u8; 0] = []
+    let n: i64 = marrow.Data.registry_ids(rh, mut probe)
+    if n <= 0i64 || n > 4_194_304i64 { return }
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    let n2: i64 = marrow.Data.registry_ids(rh, mut buf.view_of_mut())
+    if n2 != n { return }
+    let raw: [u8] = buf.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 10u8 || raw[i] == 0u8 {
+            if i > start {
+                let s: str = std.text.from_utf8_slice(raw[start..i]) ?? ""
+                let t: str = s.trim()
+                if !t.is_empty() {
+                    cat.item_names.insert(id_hash(t), t)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Looks up `"ns:path"` for `item_hash` (empty string if unknown).
+pub fn cat_item_name(mut cat: BlockCatalog, item_hash: u64) -> str needs { marrow.Data } {
+    if item_hash == 0u64 { return "" }
+    cat_seed_items(mut cat)
+    match cat.item_names.get_view(item_hash) {
+        .Some(s) => s.to_owned(),
+        .None => "",
+    }
+}
+
+/// Returns `true` when `state_id` is allowed to be broken/moved/voided by the Builder.
+pub fn is_block_removable(
+    mut cat: BlockCatalog,
+    state_id: u32,
+    facts: marrow.BlockFacts,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 { return false }
+    if facts.hardness < 0.0f32 { return false }
+    let bh: u64 = cat_base_hash(mut cat, state_id)
+    if bh == 0u64 || is_hard_denied_block(bh) { return false }
+    if marrow.Data.tag_has(id_hash(TAG_DONT_REMOVE_ME), resource.key_from_bits(bh)) {
+        return false
+    }
+    true
+}
+
+/// Checks whether `state_id` (or its base block hash) matches a `ShapeCardData` `void_mask`.
+pub fn is_block_voided(
+    mut cat: BlockCatalog,
+    state_id: u32,
+    void_mask: u8,
+    tag_matching: bool,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if void_mask == 0u8 || state_id == 0u32 { return false }
+    let bh: u64 = cat_base_hash(mut cat, state_id)
+    let rk: resource.ResourceKey = resource.key_from_bits(bh)
+    if (void_mask & VOID_STONE) != 0u8 {
+        if bh == id_hash("minecraft:stone") || (tag_matching && marrow.Data.tag_has(id_hash("c:stones"), rk)) { return true }
+    }
+    if (void_mask & VOID_COBBLE) != 0u8 {
+        if bh == id_hash("minecraft:cobblestone") || (tag_matching && marrow.Data.tag_has(id_hash("c:cobblestones"), rk)) { return true }
+    }
+    if (void_mask & VOID_DIRT) != 0u8 {
+        if bh == id_hash("minecraft:dirt") || bh == id_hash("minecraft:grass_block")
+            || (tag_matching && marrow.Data.tag_has(id_hash("minecraft:dirt"), rk)) { return true }
+    }
+    if (void_mask & VOID_SAND) != 0u8 {
+        if bh == id_hash("minecraft:sand") || (tag_matching && marrow.Data.tag_has(id_hash("c:sands"), rk)) { return true }
+    }
+    if (void_mask & VOID_GRAVEL) != 0u8 {
+        if bh == id_hash("minecraft:gravel") || (tag_matching && marrow.Data.tag_has(id_hash("c:gravels"), rk)) { return true }
+    }
+    if (void_mask & VOID_NETHERRACK) != 0u8 {
+        if bh == id_hash("minecraft:netherrack") || (tag_matching && marrow.Data.tag_has(id_hash("c:netherracks"), rk)) { return true }
+    }
+    if (void_mask & VOID_ENDSTONE) != 0u8 {
+        if bh == id_hash("minecraft:end_stone") || (tag_matching && marrow.Data.tag_has(id_hash("c:end_stones"), rk)) { return true }
+    }
+    false
+}
+
+/// Checks whether `(item_hash, meta_id)` matches `filter`.
+/// Returns `true` when allowed (an empty whitelist rejects all; an empty blacklist accepts all, matching RFToolsBase).
+pub fn filter_matches(
+    mut cat: BlockCatalog,
+    filter: FilterData,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if item_hash == 0u64 { return filter.blacklist }
+    let dmg: u32 = if filter.match_damage {
+        match marrow.WorldRead.item_details_for(item_hash, meta_id) {
+            .Some(d) => d.damage,
+            .None => 0u32,
+        }
+    } else { 0u32 }
+    let ch: u64 = if filter.match_components && meta_id != 0u32 {
+        match read_host_mcp1(meta_id) {
+            .Some(raw) => if component.is_empty_canonical_patch(raw.view_of()) { 0u64 } else { std.hash.xxh64(raw.view_of(), 0u64) },
+            .None => 0u64,
+        }
+    } else { 0u64 }
+    let nh: u64 = if filter.match_mod {
+        let nm: str = cat_item_name(mut cat, item_hash)
+        if nm.is_empty() { 0u64 } else { id_hash(id_namespace(nm)) }
+    } else { 0u64 }
+
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < filter.entries.len() {
+        let e: FilterEntry = filter.entries[i]
+        i += 1u64
+        if e.item_hash == 0u64 { continue }
+        let ok: bool = if filter.match_mod {
+            nh != 0u64 && e.ns_hash == nh
+        } else {
+            e.item_hash == item_hash
+        }
+        if !ok { continue }
+        if filter.match_damage && e.damage != dmg { continue }
+        if filter.match_components && e.comp_hash != ch { continue }
+        found = true
+        break
+    }
+    if filter.blacklist { !found } else { found }
+}
+
+/// Builds a `FilterEntry` from a live `(item_hash, meta_id)`.
+pub fn make_filter_entry(mut cat: BlockCatalog, item_hash: u64, meta_id: u32) -> FilterEntry needs { marrow.WorldRead, marrow.Data } {
+    if item_hash == 0u64 { return FilterEntry.empty() }
+    let dmg: u32 = match marrow.WorldRead.item_details_for(item_hash, meta_id) {
+        .Some(d) => d.damage,
+        .None => 0u32,
+    }
+    let ch: u64 = if meta_id != 0u32 {
+        match read_host_mcp1(meta_id) {
+            .Some(raw) => if component.is_empty_canonical_patch(raw.view_of()) { 0u64 } else { std.hash.xxh64(raw.view_of(), 0u64) },
+            .None => 0u64,
+        }
+    } else { 0u64 }
+    let nm: str = cat_item_name(mut cat, item_hash)
+    let nh: u64 = if nm.is_empty() { 0u64 } else { id_hash(id_namespace(nm)) }
+    FilterEntry { item_hash, comp_hash: ch, damage: dmg, ns_hash: nh }
+}
+
+/// Adds `entry` into the first empty slot of `fd` if not already present. Returns `true` if added.
+pub fn filter_add_unique(mut fd: FilterData, entry: FilterEntry) -> bool {
+    if entry.item_hash == 0u64 { return false }
+    let first_empty: i32 = -1i32
+    let i: u64 = 0u64
+    while i < fd.entries.len() {
+        if fd.entries[i].item_hash == 0u64 {
+            if first_empty < 0i32 { first_empty = i.to_i32() }
+        } else if fd.entries[i].item_hash == entry.item_hash && fd.entries[i].comp_hash == entry.comp_hash {
+            return false
+        }
+        i += 1u64
+    }
+    if first_empty < 0i32 { return false }
+    fd.entries[first_empty.to_u64()] = entry
+    true
+}
+
+// --- SavedStack <-> StackHandle ---
+
+/// Returns the maximum stack size for `(item_hash, meta_id)`.
+pub fn max_stack_for(item_hash: u64, meta_id: u32) -> u32 needs { marrow.WorldRead } {
+    if item_hash == 0u64 { return 64u32 }
+    if is_single_stack_rftb(item_hash) { return 1u32 }
+    match marrow.WorldRead.item_details_for(item_hash, meta_id) {
+        .Some(d) => if d.max_stack >= 1u32 && d.max_stack <= 99u32 { d.max_stack } else { 64u32 },
+        .None => 64u32,
+    }
+}
+
+/// Converts a live `marrow.StackHandle` into a `SavedStack` (capturing `MCP1` bytes).
+pub fn saved_from_live(sh: marrow.StackHandle) -> SavedStack needs { marrow.WorldRead } {
+    if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
+        return SavedStack.empty()
+    }
+    let mid: u32 = stack_meta_id(sh)
+    let raw: Vec<u8> = if mid == 0u32 || mid == marrow.META_ID_INVALID {
+        Vec.new<u8>()
+    } else {
+        match read_host_mcp1(mid) {
+            .Some(b) => if component.is_empty_canonical_patch(b.view_of()) { Vec.new<u8>() } else { b },
+            .None => Vec.new<u8>(),
+        }
+    }
+    SavedStack {
+        item_hash: sh.key.bits,
+        count: clamp_i64(sh.amount, 1i64, 9999i64).to_u32(),
+        meta_id: if raw.is_empty() { 0u32 } else { mid },
+        mcp1: move raw,
+    }
+}
+
+/// Ensures `s.meta_id` is interned on the live host and returns the matching `marrow.StackHandle`.
+pub fn saved_to_live(mut s: SavedStack) -> marrow.StackHandle needs { marrow.WorldWrite } {
+    if s.is_empty() { return marrow.stack_handle_empty() }
+    if s.meta_id == 0u32 && !s.mcp1.is_empty() && !component.is_empty_canonical_patch(s.mcp1.view_of()) {
+        let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, s.mcp1.view_of())
+        if mid != marrow.META_ID_INVALID {
+            s.meta_id = mid
+        }
+    }
+    marrow.StackHandle {
+        key: resource.key_from_bits(s.item_hash),
+        amount: s.count.to_i64(),
+        aux_val: s.meta_id.to_u64(),
+    }
+}
+
+/// Converts a `SavedStack` into a `SlotSnap` (re-interning `meta_id` if needed).
+pub fn saved_to_snap(mut s: SavedStack) -> SlotSnap needs { marrow.WorldWrite } {
+    if s.is_empty() { return SlotSnap.empty() }
+    let sh: marrow.StackHandle = saved_to_live(mut s)
+    SlotSnap { item_hash: sh.key.bits, count: s.count, meta_id: stack_meta_id(sh) }
+}
+
+/// Drops a `SavedStack` in-world at `pos` (centered, `pickup_delay = 10`).
+pub fn drop_saved_stack(pos: DimPos, mut s: SavedStack) needs { marrow.WorldWrite } {
+    if s.is_empty() { return }
+    let sh: marrow.StackHandle = saved_to_live(mut s)
+    let p: marrow.Vec3d = marrow.Vec3d {
+        x: pos.x.to_f64() + 0.5f64,
+        y: pos.y.to_f64() + 0.5f64,
+        z: pos.z.to_f64() + 0.5f64,
+    }
+    let v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+    let _ = marrow.WorldWrite.drop_item_ex(pos.dim, p, v, sh, 10i32)
+    s = SavedStack.empty()
+}
+
+/// Inserts `s` into `player_id`'s 36 main inventory slots (preserving `meta_id`), dropping any overflow at their feet.
+pub fn give_or_drop_player(player_id: u32, mut s: SavedStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s.is_empty() { return }
+    let sh0: marrow.StackHandle = saved_to_live(mut s)
+    let mid: u32 = stack_meta_id(sh0)
+    let max_s: u32 = max_stack_for(s.item_hash, mid)
+    let rem: u32 = s.count
+
+    if player_id != 0u32 {
+        // Pass 1: merge into matching partial stacks.
+        if max_s > 1u32 {
+            let sl: u16 = 0u16
+            while sl < PLAYER_INV_SLOTS && rem > 0u32 {
+                let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, sl)
+                if !marrow.stack_handle_is_empty(cur) && cur.key.bits == s.item_hash && stack_meta_id(cur) == mid {
+                    let have: u32 = if cur.amount < 0i64 { 0u32 } else { cur.amount.to_u32() }
+                    if have < max_s {
+                        let add: u32 = if max_s - have < rem { max_s - have } else { rem }
+                        let next: marrow.StackHandle = marrow.StackHandle {
+                            key: cur.key, amount: (have + add).to_i64(), aux_val: mid.to_u64(),
+                        }
+                        if marrow.WorldWrite.set_player_slot(player_id, sl, next) {
+                            rem -= add
+                        }
+                    }
+                }
+                sl += 1u16
+            }
+        }
+        // Pass 2: fill empty slots.
+        let sl: u16 = 0u16
+        while sl < PLAYER_INV_SLOTS && rem > 0u32 {
+            let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, sl)
+            if marrow.stack_handle_is_empty(cur) {
+                let add: u32 = if max_s < rem { max_s } else { rem }
+                let next: marrow.StackHandle = marrow.StackHandle {
+                    key: resource.key_from_bits(s.item_hash), amount: add.to_i64(), aux_val: mid.to_u64(),
+                }
+                if marrow.WorldWrite.set_player_slot(player_id, sl, next) {
+                    rem -= add
+                }
+            }
+            sl += 1u16
+        }
+    }
+
+    if rem > 0u32 && player_id != 0u32 {
+        let dim: i32 = marrow.WorldRead.player_dim(player_id)
+        let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        let drop_sh: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(s.item_hash), amount: rem.to_i64(), aux_val: mid.to_u64(),
+        }
+        let _ = marrow.WorldWrite.drop_item_ex(dim, pp, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, drop_sh, 0i32)
+    }
+    s = SavedStack.empty()
+}
+
+// --- Adjacent PortBus (item + fluid) & vanilla container helpers ---
+
+@derive(Copy, Eq)
+priv enum AdjKind {
+    None
+    PortBus { pub face: u8 }
+    Vanilla
+}
+
+priv fn probe_item_inv(pos: DimPos, face: u8) -> AdjKind needs { marrow.WorldRead } {
+    let page: [marrow.PortSlotView; 1] = [marrow.PortSlotView {
+        resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32,
+    }]
+    if marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, 0u32, mut page) > 0u32 {
+        return .PortBus { face }
+    }
+    if face != prim.FACE_NONE {
+        if marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, 0u32, mut page) > 0u32 {
+            return .PortBus { face: prim.FACE_NONE }
+        }
+    }
+    if marrow.WorldRead.port_info(pos.dim, pos.x, pos.y, pos.z, face) is .Some(pi) {
+        if pi.slot_count > 0u16 { return .Vanilla }
+    }
+    .None
+}
+
+/// Inserts up to `amount` of `(item_hash, meta_id)` into the container at `pos` from `face`.
+/// Returns the exact count inserted.
+pub fn inv_insert_at(
+    pos: DimPos,
+    face: u8,
+    item_hash: u64,
+    meta_id: u32,
+    amount: u32,
+    simulate: bool,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount == 0u32 || item_hash == 0u64 || meta_id == marrow.META_ID_INVALID { return 0u32 }
+    match probe_item_inv(pos, face) {
+        .None => 0u32,
+        .PortBus { face: pf } => {
+            let got: i64 = marrow.WorldWrite.port_insert(
+                pos.dim, pos.x, pos.y, pos.z, pf, marrow.PORT_DOMAIN_ITEM,
+                item_hash, meta_id, amount.to_i64(), simulate,
+            )
+            if got <= 0i64 && pf != prim.FACE_NONE {
+                got = marrow.WorldWrite.port_insert(
+                    pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM,
+                    item_hash, meta_id, amount.to_i64(), simulate,
+                )
+            }
+            clamp_i64(got, 0i64, amount.to_i64()).to_u32()
+        },
+        .Vanilla => {
+            let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+                pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+                item_hash, meta_id, amount.to_i64(), 0u16, simulate,
+            )
+            clamp_i64(res.moved, 0i64, amount.to_i64()).to_u32()
+        },
+    }
+}
+
+/// Inserts `(item_hash, meta_id, amount)` into the inventory above (`+Y`) then below (`-Y`) `builder_pos`.
+/// Returns the remaining uninserted count (`0` when all inserted).
+pub fn insert_above_below(
+    builder_pos: DimPos,
+    item_hash: u64,
+    meta_id: u32,
+    amount: u32,
+    simulate: bool,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount == 0u32 || item_hash == 0u64 { return 0u32 }
+    let rem: u32 = amount
+    let up: DimPos = builder_pos.offset(0i32, 1i32, 0i32)
+    let m1: u32 = inv_insert_at(up, 0u8, item_hash, meta_id, rem, simulate)
+    rem -= m1
+    if rem > 0u32 {
+        let dn: DimPos = builder_pos.offset(0i32, -1i32, 0i32)
+        let m2: u32 = inv_insert_at(dn, 1u8, item_hash, meta_id, rem, simulate)
+        rem -= m2
+    }
+    rem
+}
+
+/// Extracts `1` plain unit of `item_hash` (with `meta_id == 0`) from `pos` via `face`.
+pub fn inv_extract_exact_one(pos: DimPos, face: u8, item_hash: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if item_hash == 0u64 { return false }
+    match probe_item_inv(pos, face) {
+        .None => false,
+        .PortBus { face: pf } => {
+            let got: i64 = marrow.WorldWrite.port_extract(
+                pos.dim, pos.x, pos.y, pos.z, pf, marrow.PORT_DOMAIN_ITEM,
+                item_hash, component.META_ID_EMPTY, 1i64, false,
+            )
+            if got <= 0i64 && pf != prim.FACE_NONE {
+                got = marrow.WorldWrite.port_extract(
+                    pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM,
+                    item_hash, component.META_ID_EMPTY, 1i64, false,
+                )
+            }
+            got == 1i64
+        },
+        .Vanilla => {
+            let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+                pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+                item_hash, component.META_ID_EMPTY, -1i64, 0u16, false,
+            )
+            res.moved == -1i64
+        },
+    }
+}
+
+/// Extracts `1` placeable block item from `pos` via `face`.
+/// If `want_item_hash != 0`, extracts only that item; otherwise picks the first plain `BlockItem` matching `filter`.
+/// Returns `.Some((item_hash, state_id))` on success.
+priv fn take_placeable_at(
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    face: u8,
+    want_item_hash: u64,
+    has_filter: bool,
+    filter: FilterData,
+) -> Option<(u64, u32)> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if want_item_hash != 0u64 {
+        let .Some(sid) = marrow.WorldRead.item_to_block(want_item_hash) else { return .None }
+        if sid == 0u32 { return .None }
+        if inv_extract_exact_one(pos, face, want_item_hash) {
+            return .Some((want_item_hash, sid))
+        }
+        return .None
+    }
+    match probe_item_inv(pos, face) {
+        .None => .None,
+        .PortBus { face: pf } => {
+            let page: [marrow.PortSlotView; 32] = [marrow.PortSlotView {
+                resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32,
+            }; 32]
+            let start: u32 = 0u32
+            while start < MAX_SCAN_SLOTS {
+                let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, pf, marrow.PORT_DOMAIN_ITEM, start, mut page)
+                if start >= total { break }
+                let avail: u32 = if total - start > 32u32 { 32u32 } else { total - start }
+                let i: u64 = 0u64
+                while i < avail.to_u64() {
+                    let sv: marrow.PortSlotView = page[i]
+                    i += 1u64
+                    if sv.resource_hash == 0u64 || sv.amount <= 0i64 || sv.meta_id != 0u32 { continue }
+                    if has_filter && !filter_matches(mut cat, filter, sv.resource_hash, 0u32) { continue }
+                    if marrow.WorldRead.item_to_block(sv.resource_hash) is .Some(sid) {
+                        if sid != 0u32 && !is_hard_denied_block(cat_base_hash(mut cat, sid)) {
+                            let got: i64 = marrow.WorldWrite.port_extract(
+                                pos.dim, pos.x, pos.y, pos.z, pf, marrow.PORT_DOMAIN_ITEM,
+                                sv.resource_hash, 0u32, 1i64, false,
+                            )
+                            if got <= 0i64 && pf != prim.FACE_NONE {
+                                got = marrow.WorldWrite.port_extract(
+                                    pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM,
+                                    sv.resource_hash, 0u32, 1i64, false,
+                                )
+                            }
+                            if got == 1i64 { return .Some((sv.resource_hash, sid)) }
+                        }
+                    }
+                }
+                start += avail
+            }
+            .None
+        },
+        .Vanilla => {
+            let .Some(pi) = marrow.WorldRead.port_info(pos.dim, pos.x, pos.y, pos.z, face) else { return .None }
+            let lim: u16 = if pi.slot_count > 256u16 { 256u16 } else { pi.slot_count }
+            let sl: u16 = 0u16
+            while sl < lim {
+                let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, face, sl)
+                if !marrow.stack_handle_is_empty(sh) && sh.amount > 0i64 && stack_meta_id(sh) == 0u32 {
+                    let ih: u64 = sh.key.bits
+                    if !has_filter || filter_matches(mut cat, filter, ih, 0u32) {
+                        if marrow.WorldRead.item_to_block(ih) is .Some(sid) {
+                            if sid != 0u32 && !is_hard_denied_block(cat_base_hash(mut cat, sid)) {
+                                let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+                                    pos.dim, pos.x, pos.y, pos.z, face, sl, ih, 0u32, -1i64, 0u16, false,
+                                )
+                                if res.moved == -1i64 { return .Some((ih, sid)) }
+                            }
+                        }
+                    }
+                }
+                sl += 1u16
+            }
+            .None
+        },
+    }
+}
+
+/// Takes `1` placeable block item from the inventory above (`+Y`) or below (`-Y`) `builder_pos`.
+pub fn take_placeable_above_below(
+    mut cat: BlockCatalog,
+    builder_pos: DimPos,
+    want_item_hash: u64,
+    has_filter: bool,
+    filter: FilterData,
+) -> Option<(u64, u32)> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let up: DimPos = builder_pos.offset(0i32, 1i32, 0i32)
+    if take_placeable_at(mut cat, up, 0u8, want_item_hash, has_filter, filter) is .Some(r) {
+        return .Some(r)
+    }
+    let dn: DimPos = builder_pos.offset(0i32, -1i32, 0i32)
+    take_placeable_at(mut cat, dn, 1u8, want_item_hash, has_filter, filter)
+}
+
+/// Inserts `1000` mB of `fluid_hash` atomically into a `PortBus` fluid tank above or below `builder_pos`.
+/// Returns `true` only if the full `1000` mB was accepted (simulate-then-commit, zero fluid loss!).
+pub fn insert_fluid_above_below(builder_pos: DimPos, fluid_hash: u64, amount_mb: i64) -> bool needs { marrow.WorldWrite } {
+    if fluid_hash == 0u64 || amount_mb <= 0i64 { return false }
+    let dirs: [(i32, u8); 2] = [(1i32, 0u8), (-1i32, 1u8)]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let (dy, face) = dirs[i]
+        let p: DimPos = builder_pos.offset(0i32, dy, 0i32)
+        let faces: [u8; 2] = [face, prim.FACE_NONE]
+        let j: u64 = 0u64
+        while j < 2u64 {
+            let f: u8 = faces[j]
+            let sim: i64 = marrow.WorldWrite.port_insert(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount_mb, true)
+            if sim >= amount_mb {
+                let got: i64 = marrow.WorldWrite.port_insert(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount_mb, false)
+                if got >= amount_mb { return true }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Extracts `1000` mB of any available fluid from a `PortBus` fluid tank above or below `builder_pos`.
+/// Only commits when a full `1000` mB is available AND `only_vanilla_placeable` allows mapping it to a block.
+pub fn extract_fluid_above_below(builder_pos: DimPos, amount_mb: i64) -> Option<u64> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount_mb <= 0i64 { return .None }
+    let dirs: [(i32, u8); 2] = [(1i32, 0u8), (-1i32, 1u8)]
+    let page: [marrow.PortSlotView; 16] = [marrow.PortSlotView {
+        resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32,
+    }; 16]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let (dy, face) = dirs[i]
+        let p: DimPos = builder_pos.offset(0i32, dy, 0i32)
+        let faces: [u8; 2] = [face, prim.FACE_NONE]
+        let j: u64 = 0u64
+        while j < 2u64 {
+            let f: u8 = faces[j]
+            let total: u32 = marrow.WorldRead.port_slots_query(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, 0u32, mut page)
+            let lim: u64 = if total > 16u32 { 16u64 } else { total.to_u64() }
+            let k: u64 = 0u64
+            while k < lim {
+                let sv: marrow.PortSlotView = page[k]
+                k += 1u64
+                if sv.resource_hash != 0u64 && sv.amount >= amount_mb {
+                    let sim: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, amount_mb, true)
+                    if sim >= amount_mb {
+                        let got: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, amount_mb, false)
+                        if got >= amount_mb { return .Some(sv.resource_hash) }
+                    }
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Copies up to 30 unique items from a container at `pos` into `fd` (for `FilterModule` sneak-RMB).
+/// Returns `true` when `pos` was a container.
+pub fn copy_container_into_filter(mut cat: BlockCatalog, pos: DimPos, mut fd: FilterData) -> bool needs { marrow.WorldRead, marrow.Data } {
+    match probe_item_inv(pos, prim.FACE_NONE) {
+        .None => false,
+        .PortBus { face: pf } => {
+            let page: [marrow.PortSlotView; 32] = [marrow.PortSlotView {
+                resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32,
+            }; 32]
+            let total: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, pf, marrow.PORT_DOMAIN_ITEM, 0u32, mut page)
+            let lim: u64 = if total > 32u32 { 32u64 } else { total.to_u64() }
+            let i: u64 = 0u64
+            while i < lim {
+                if page[i].resource_hash != 0u64 && page[i].amount > 0i64 {
+                    let e: FilterEntry = make_filter_entry(mut cat, page[i].resource_hash, page[i].meta_id)
+                    let _ = filter_add_unique(mut fd, e)
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Vanilla => {
+            let .Some(pi) = marrow.WorldRead.port_info(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE) else { return false }
+            let lim: u16 = if pi.slot_count > 64u16 { 64u16 } else { pi.slot_count }
+            let sl: u16 = 0u16
+            while sl < lim {
+                let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, sl)
+                if !marrow.stack_handle_is_empty(sh) && sh.amount > 0i64 {
+                    let e: FilterEntry = make_filter_entry(mut cat, sh.key.bits, stack_meta_id(sh))
+                    let _ = filter_add_unique(mut fd, e)
+                }
+                sl += 1u16
+            }
+            true
+        },
+    }
+}
+
+/// Registers or unregisters dynamic `PortBus` item/energy endpoints for a machine at `pos`.
+pub fn set_machine_ports(pos: DimPos, has_item: bool, has_energy: bool, energy_cap: i64, register: bool) needs { marrow.WorldWrite } {
+    if register {
+        if has_item {
+            if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64) {
+                let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
+            }
+        }
+        if has_energy {
+            let cap: i64 = if energy_cap < 1i64 { 1i64 } else { energy_cap }
+            if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap) {
+                let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_FLAG_DYNAMIC)
+            }
+        }
+    } else {
+        if has_item {
+            let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        }
+        if has_energy {
+            let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+        }
+    }
+}
+
+// --- Pure conservation slot-click engine (shared by live server and fuzz tests!) ---
+
+/// Applies a left or right click between `slot` and `cursor`, respecting `allow_insert` and `slot_max`.
+/// Strictly conserves total item count and `MCP1` metadata in every branch.
+pub fn click_slot_pair(
+    mut slot: SavedStack,
+    mut cursor: SavedStack,
+    click_kind: u8,
+    allow_insert: bool,
+    slot_max: u32,
+) {
+    let cap: u32 = if slot_max < 1u32 { 1u32 } else { slot_max }
+    if click_kind == CLICK_LEFT || click_kind == CLICK_GATHER {
+        if cursor.is_empty() {
+            if !slot.is_empty() {
+                cursor = slot.clone_stack()
+                slot = SavedStack.empty()
+            }
+        } else if slot.is_empty() {
+            if allow_insert {
+                let mv: u32 = if cursor.count > cap { cap } else { cursor.count }
+                slot = cursor.clone_stack()
+                slot.count = mv
+                if cursor.count > mv { cursor.count -= mv } else { cursor = SavedStack.empty() }
+            }
+        } else if slot.same_item(cursor) && allow_insert && slot.count < cap {
+            let room: u32 = cap - slot.count
+            let mv: u32 = if cursor.count > room { room } else { cursor.count }
+            slot.count += mv
+            if cursor.count > mv { cursor.count -= mv } else { cursor = SavedStack.empty() }
+        } else if allow_insert && cursor.count <= cap {
+            let tmp: SavedStack = slot.clone_stack()
+            slot = cursor.clone_stack()
+            cursor = move tmp
+        }
+    } else if click_kind == CLICK_RIGHT {
+        if cursor.is_empty() {
+            if !slot.is_empty() {
+                let take: u32 = (slot.count + 1u32) / 2u32
+                cursor = slot.clone_stack()
+                cursor.count = take
+                if slot.count > take { slot.count -= take } else { slot = SavedStack.empty() }
+            }
+        } else if slot.is_empty() {
+            if allow_insert {
+                slot = cursor.clone_stack()
+                slot.count = 1u32
+                if cursor.count > 1u32 { cursor.count -= 1u32 } else { cursor = SavedStack.empty() }
+            }
+        } else if slot.same_item(cursor) && allow_insert && slot.count < cap {
+            slot.count += 1u32
+            if cursor.count > 1u32 { cursor.count -= 1u32 } else { cursor = SavedStack.empty() }
+        } else if allow_insert && cursor.count <= cap {
+            let tmp: SavedStack = slot.clone_stack()
+            slot = cursor.clone_stack()
+            cursor = move tmp
+        }
+    }
+}
+
+/// Inserts as much of `src` as fits into `dst` (respecting `cap`). Returns count moved.
+pub fn merge_into_saved(mut dst: SavedStack, mut src: SavedStack, cap: u32) -> u32 {
+    if src.is_empty() || cap == 0u32 { return 0u32 }
+    if dst.is_empty() {
+        let mv: u32 = if src.count > cap { cap } else { src.count }
+        dst = src.clone_stack()
+        dst.count = mv
+        if src.count > mv { src.count -= mv } else { src = SavedStack.empty() }
+        return mv
+    }
+    if !dst.same_item(src) || dst.count >= cap { return 0u32 }
+    let room: u32 = cap - dst.count
+    let mv: u32 = if src.count > room { room } else { src.count }
+    dst.count += mv
+    if src.count > mv { src.count -= mv } else { src = SavedStack.empty() }
+    mv
+}
+
+/// Checks whether `item_hash` is accepted in `screen_id`'s machine slot `slot_idx`.
+@budget(max_heap_allocs: 0)
+pub fn machine_slot_accepts(screen_id: u16, slot_idx: u64, item_hash: u64) -> bool {
+    if item_hash == 0u64 { return false }
+    if screen_id == SCREEN_BUILDER {
+        if slot_idx == 0u64 { return card_type_of(item_hash) != .None }
+        if slot_idx == 1u64 { return is_filter_module_hash(item_hash) }
+        return false
+    }
+    if screen_id == SCREEN_SHIELD {
+        if slot_idx == 0u64 { return true } // Camo block (checked via item_to_block when applying mimic)
+        if slot_idx == 1u64 { return card_is_shape(card_type_of(item_hash)) }
+        if slot_idx == 2u64 { return is_shard_hash(item_hash) }
+        return false
+    }
+    if screen_id == SCREEN_SCANNER {
+        if slot_idx == 0u64 || slot_idx == 1u64 { return card_is_shape(card_type_of(item_hash)) }
+        if slot_idx == 2u64 { return is_filter_module_hash(item_hash) }
+        if slot_idx == 3u64 { return true }
+        return false
+    }
+    if screen_id == SCREEN_COMPOSER {
+        return slot_idx <= COMPOSER_SLOTS && card_is_shape(card_type_of(item_hash))
+    }
+    if screen_id == SCREEN_PROJECTOR {
+        return slot_idx == 0u64 && card_is_shape(card_type_of(item_hash))
+    }
+    if screen_id == SCREEN_MOVER {
+        return slot_idx == 0u64 && item_hash == rftb_hash(ITM_VEHICLE_CARD)
+    }
+    if screen_id == SCREEN_VEHICLE_BUILDER {
+        if slot_idx == 0u64 { return item_hash == rftb_hash(ITM_SPACE_CHAMBER_CARD) }
+        if slot_idx == 1u64 { return item_hash == rftb_hash(ITM_VEHICLE_CARD) }
+        return false
+    }
+    false
+}
+
+/// Applies a validated `C2S_SLOT_CLICK` against `machine_slots` and `player_id`'s 36 main slots + `cursor`.
+/// Returns `true` if any machine slot changed.
+pub fn handle_container_click(
+    player_id: u32,
+    screen_id: u16,
+    mut machine_slots: Vec<SavedStack>,
+    mut cursor: SavedStack,
+    is_player: bool,
+    slot_u8: u8,
+    click_kind: u8,
+    arg: u8,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if is_player {
+        let pslot: u16 = slot_u8.to_u16()
+        if pslot >= PLAYER_INV_SLOTS { return false }
+        let cur_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, pslot)
+        let ps: SavedStack = saved_from_live(cur_sh)
+        if click_kind == CLICK_QUICK {
+            if ps.is_empty() { return false }
+            let changed: bool = false
+            let i: u64 = 0u64
+            while i < machine_slots.len() && !ps.is_empty() {
+                if machine_slot_accepts(screen_id, i, ps.item_hash) {
+                    let cap: u32 = max_stack_for(ps.item_hash, ps.meta_id)
+                    let ms: SavedStack = machine_slots[i].clone_stack()
+                    let mv: u32 = merge_into_saved(mut ms, mut ps, cap)
+                    if mv > 0u32 {
+                        machine_slots[i] = move ms
+                        changed = true
+                    }
+                }
+                i += 1u64
+            }
+            if changed {
+                let next_sh: marrow.StackHandle = saved_to_live(mut ps)
+                let _ = marrow.WorldWrite.set_player_slot(player_id, pslot, next_sh)
+            }
+            return changed
+        }
+        if click_kind == CLICK_DROP {
+            if ps.is_empty() { return false }
+            let drop_cnt: u32 = if arg != 0u8 { ps.count } else { 1u32 }
+            let ds: SavedStack = ps.clone_stack()
+            ds.count = drop_cnt
+            if ps.count > drop_cnt { ps.count -= drop_cnt } else { ps = SavedStack.empty() }
+            let next_sh: marrow.StackHandle = saved_to_live(mut ps)
+            if marrow.WorldWrite.set_player_slot(player_id, pslot, next_sh) {
+                let dim: i32 = marrow.WorldRead.player_dim(player_id)
+                let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+                let dsh: marrow.StackHandle = saved_to_live(mut ds)
+                let _ = marrow.WorldWrite.drop_item_ex(dim, pp, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, dsh, 20i32)
+            }
+            return false
+        }
+        if click_kind == CLICK_HOTBAR {
+            if arg > 8u8 || arg.to_u16() == pslot { return false }
+            let hs: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, arg.to_u16())
+            if marrow.WorldWrite.set_player_slot(player_id, pslot, hs) {
+                let _ = marrow.WorldWrite.set_player_slot(player_id, arg.to_u16(), cur_sh)
+            }
+            return false
+        }
+        let cap: u32 = if !cursor.is_empty() { max_stack_for(cursor.item_hash, cursor.meta_id) } else { 64u32 }
+        click_slot_pair(mut ps, mut cursor, click_kind, true, cap)
+        let next_sh: marrow.StackHandle = saved_to_live(mut ps)
+        let _ = marrow.WorldWrite.set_player_slot(player_id, pslot, next_sh)
+        return false
+    }
+
+    let idx: u64 = slot_u8.to_u64()
+    if idx >= machine_slots.len() { return false }
+    let ms: SavedStack = machine_slots[idx].clone_stack()
+    if click_kind == CLICK_QUICK {
+        if ms.is_empty() { return false }
+        let before: u32 = ms.count
+        let sh0: marrow.StackHandle = saved_to_live(mut ms)
+        let mid: u32 = stack_meta_id(sh0)
+        let cap: u32 = max_stack_for(ms.item_hash, mid)
+        let rem: u32 = ms.count
+        // Merge into player partial stacks, then empty slots.
+        if cap > 1u32 {
+            let sl: u16 = 0u16
+            while sl < PLAYER_INV_SLOTS && rem > 0u32 {
+                let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, sl)
+                if !marrow.stack_handle_is_empty(cur) && cur.key.bits == ms.item_hash && stack_meta_id(cur) == mid {
+                    let have: u32 = if cur.amount < 0i64 { 0u32 } else { cur.amount.to_u32() }
+                    if have < cap {
+                        let add: u32 = if cap - have < rem { cap - have } else { rem }
+                        let nx: marrow.StackHandle = marrow.StackHandle { key: cur.key, amount: (have + add).to_i64(), aux_val: mid.to_u64() }
+                        if marrow.WorldWrite.set_player_slot(player_id, sl, nx) { rem -= add }
+                    }
+                }
+                sl += 1u16
+            }
+        }
+        let sl: u16 = 0u16
+        while sl < PLAYER_INV_SLOTS && rem > 0u32 {
+            let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, sl)
+            if marrow.stack_handle_is_empty(cur) {
+                let add: u32 = if cap < rem { cap } else { rem }
+                let nx: marrow.StackHandle = marrow.StackHandle { key: resource.key_from_bits(ms.item_hash), amount: add.to_i64(), aux_val: mid.to_u64() }
+                if marrow.WorldWrite.set_player_slot(player_id, sl, nx) { rem -= add }
+            }
+            sl += 1u16
+        }
+        if rem == before { return false }
+        if rem == 0u32 { machine_slots[idx] = SavedStack.empty() } else { ms.count = rem; machine_slots[idx] = move ms }
+        return true
+    }
+    if click_kind == CLICK_HOTBAR {
+        if arg > 8u8 { return false }
+        let hsh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, arg.to_u16())
+        let hs: SavedStack = saved_from_live(hsh)
+        if !hs.is_empty() && !machine_slot_accepts(screen_id, idx, hs.item_hash) { return false }
+        let out_sh: marrow.StackHandle = saved_to_live(mut ms)
+        if marrow.WorldWrite.set_player_slot(player_id, arg.to_u16(), out_sh) {
+            machine_slots[idx] = move hs
+            return true
+        }
+        return false
+    }
+    if click_kind == CLICK_DROP {
+        if ms.is_empty() { return false }
+        let drop_cnt: u32 = if arg != 0u8 { ms.count } else { 1u32 }
+        let ds: SavedStack = ms.clone_stack()
+        ds.count = drop_cnt
+        if ms.count > drop_cnt { ms.count -= drop_cnt; machine_slots[idx] = move ms } else { machine_slots[idx] = SavedStack.empty() }
+        let dim: i32 = marrow.WorldRead.player_dim(player_id)
+        let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        let dsh: marrow.StackHandle = saved_to_live(mut ds)
+        let _ = marrow.WorldWrite.drop_item_ex(dim, pp, marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, dsh, 20i32)
+        return true
+    }
+    let allow: bool = cursor.is_empty() || machine_slot_accepts(screen_id, idx, cursor.item_hash)
+    let cap: u32 = if !cursor.is_empty() { max_stack_for(cursor.item_hash, cursor.meta_id) } else { 64u32 }
+    let prev_h: u64 = ms.item_hash
+    let prev_c: u32 = ms.count
+    let prev_m: u32 = ms.meta_id
+    click_slot_pair(mut ms, mut cursor, click_kind, allow, cap)
+    let changed: bool = ms.item_hash != prev_h || ms.count != prev_c || ms.meta_id != prev_m
+    machine_slots[idx] = move ms
+    changed
+}

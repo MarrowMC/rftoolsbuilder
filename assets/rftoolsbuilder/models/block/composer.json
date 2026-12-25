@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "down": "rftoolsbuilder:block/base/machinebottom",
+    "east": "rftoolsbuilder:block/base/machineside",
+    "north": "rftoolsbuilder:block/base/machineside",
+    "particle": "rftoolsbuilder:block/machinecomposer",
+    "south": "rftoolsbuilder:block/base/machineside",
+    "up": "rftoolsbuilder:block/machinecomposer",
+    "west": "rftoolsbuilder:block/base/machineside"
+  }
+}

@@ -1,0 +1,499 @@
+namespace rftoolsbuilder
+
+// Complete server + client configuration mirroring upstream BuilderConfiguration,
+// ShieldConfiguration, ScannerConfiguration, and MoverConfiguration, plus a
+// standalone `freeEnergy` (0 FE) toggle for packs without an external FE generator.
+
+/// Maximum config integer (`Integer.MAX_VALUE`).
+pub const CFG_INT_MAX: i32 = 2_147_483_647i32
+
+/// Runtime configuration for RFTools Builder.
+pub struct RftbConfig {
+    // --- General ---
+    /// When `true`, all machines operate at `0 FE` cost (useful in standalone play without an FE generator).
+    pub free_energy: bool
+
+    // --- Builder ---
+    /// Maximum FE stored in a Builder (default `1_000_000`).
+    pub builder_max_rf: i32
+    /// Maximum FE/t a Builder can receive (default `20_000`).
+    pub builder_rf_per_tick: i32
+    /// Base FE per build/copy/move/swap block operation (default `500`).
+    pub builder_rf_per_op: i32
+    /// Base FE per pump/place-liquid operation (default `300`).
+    pub builder_rf_per_liquid: i32
+    /// Base FE per quarry operation (default `300`).
+    pub builder_rf_per_quarry: i32
+    /// FE charged when skipping a filtered-out quarry block (default `50`).
+    pub builder_rf_per_skipped: i32
+    /// Base FE per non-player entity moved by Space Chamber (default `5_000`).
+    pub builder_rf_per_entity: i32
+    /// Base FE per player moved by Space Chamber (default `40_000`).
+    pub builder_rf_per_player: i32
+    /// Cross-dimension cost multiplier (default `5.0`).
+    pub dimension_cost_factor: f64
+    /// Space Chamber block-entity policy (default `Blacklist`).
+    pub te_mode: TeMode
+    /// Comma-separated block IDs for `te_mode` blacklist/whitelist.
+    pub te_list: str
+    /// Maximum Space Chamber side length (default `128`).
+    pub max_space_chamber_dim: i32
+    /// Void shape card cost factor (default `0.5`).
+    pub void_card_factor: f64
+    /// Silk quarry shape card cost factor (default `3.0`).
+    pub silk_card_factor: f64
+    /// Fortune quarry shape card cost factor (default `2.0`).
+    pub fortune_card_factor: f64
+    /// Replacement block state for non-clearing quarry/pump (default `"minecraft:dirt"`).
+    pub quarry_replace: str
+    /// Whether the Builder force-loads the active quarry chunk (default `true`).
+    pub quarry_chunkloads: bool
+    /// Whether shape cards are allowed in the Builder (default `true`).
+    pub shape_card_allowed: bool
+    /// Whether quarry shape cards are allowed (default `true`).
+    pub quarry_allowed: bool
+    /// Whether clearing quarry shape cards are allowed (default `true`).
+    pub clearing_quarry_allowed: bool
+    /// Base blocks scanned/processed per tick for shape cards (default `8`).
+    pub quarry_base_speed: i32
+    /// Extra blocks per tick at 100% infusion (default `20`).
+    pub quarry_infusion_speed: i32
+    /// Whether quarry cards may harvest block entities (default `true`).
+    pub quarry_tile_entities: bool
+    /// Maximum Builder shape-card offset per axis (default `260`).
+    pub max_builder_offset: i32
+    /// Maximum Builder shape-card dimension per axis (default `512`).
+    pub max_builder_dim: i32
+    /// Legacy sphere/cylinder shape flag (default `false`).
+    pub old_sphere_cylinder: bool
+    /// Ticks between Collect-mode sweeps (default `10`).
+    pub collect_timer: i32
+    /// FE per collected item (default `20`).
+    pub collect_rf_per_item: i32
+    /// FE per collected XP point (default `2.0`).
+    pub collect_rf_per_xp: f64
+    /// FE per tick per block of Collect area (default `0.5`).
+    pub collect_rf_per_tick_area: f64
+    /// Client: render floating progress HUD on Builders (default `true`).
+    pub show_progress_hud: bool
+
+    // --- Shield ---
+    /// Base Tier 1/2 Shield Projector max FE (default `200_000`).
+    pub shield_max_rf: i32
+    /// Base Tier 1/2 Shield Projector max FE/t receive (default `5_000`).
+    pub shield_rf_per_tick: i32
+    /// Base Tier 1 max shield blocks (T2 `*4`, T3 `*16`, T4 `*128`; default `256`).
+    pub shield_max_size: i32
+    /// Max shape-card offset for shields (default `128`).
+    pub max_shield_offset: i32
+    /// Max shape-card dimension for shields (default `256`).
+    pub max_shield_dim: i32
+    /// Max distance for disjoint Smart Wrench shield sections (default `64`).
+    pub max_disjoint_shield_dist: i32
+    /// Base FE/t per 10 shield blocks above 50 (default `8`).
+    pub shield_rf_base: i32
+    /// Extra FE/t per 10 shield blocks in Mimic mode (default `2`).
+    pub shield_rf_camo: i32
+    /// Extra FE/t per 10 shield blocks in Shield mode (default `2`).
+    pub shield_rf_shield: i32
+    /// FE per generic damage hit (default `1_000`).
+    pub shield_rf_damage: i32
+    /// FE per player-mode damage hit (default `2_000`).
+    pub shield_rf_damage_player: i32
+    /// Base shield damage per hit (default `5.0`).
+    pub shield_damage: f64
+    /// Whether `Invisible` shield rendering mode is allowed (default `true`).
+    pub allow_invisible_shield: bool
+    /// Dimensional shards consumed per Looting kill hit (default `2`).
+    pub shards_per_looting_kill: i32
+    /// Looting enchantment level for shard-boosted hits (default `3`).
+    pub looting_kill_bonus: i32
+
+    // --- Scanner / Composer / Projector ---
+    /// Scanner max FE (default `500_000`).
+    pub scanner_max_rf: i32
+    /// Scanner max FE/t receive (default `20_000`).
+    pub scanner_rf_per_tick: i32
+    /// Scanner FE/t while actively scanning (default `1_000`).
+    pub scanner_use_per_tick: i32
+    /// Projector max FE (default `500_000`).
+    pub projector_max_rf: i32
+    /// Projector max FE/t receive (default `10_000`).
+    pub projector_rf_per_tick: i32
+    /// Projector FE/t while projecting (default `1_000`).
+    pub projector_use_per_tick: i32
+    /// Max Scanner offset per axis (default `2048`).
+    pub max_scanner_offset: i32
+    /// Max Scanner dimension per axis (default `512`).
+    pub max_scanner_dim: i32
+    /// Max blocks scanned per server tick (default `262_144`, capped to `32_768` per tick for lag safety).
+    pub surface_area_per_tick: i32
+    /// Client: base projector sound volume `0.0..=1.0` (default `0.4`).
+    pub base_projector_volume: f64
+
+    // --- Mover ---
+    /// Mover Controller max FE (default `100_000`).
+    pub mover_max_rf: i32
+    /// Mover Controller max FE/t receive (default `1_000`).
+    pub mover_rf_per_tick: i32
+    /// FE used per Mover movement (default `1_000`).
+    pub mover_rf_per_move: i32
+    /// FE/t for Vehicle Control Module (default `0`).
+    pub vehicle_control_rf: i32
+    /// FE/t for Vehicle Status Module (default `2`).
+    pub vehicle_status_rf: i32
+}
+
+/// Returns upstream-default `RftbConfig`.
+pub fn RftbConfig.default() -> RftbConfig {
+    RftbConfig {
+        free_energy: false,
+        builder_max_rf: 1_000_000i32,
+        builder_rf_per_tick: 20_000i32,
+        builder_rf_per_op: 500i32,
+        builder_rf_per_liquid: 300i32,
+        builder_rf_per_quarry: 300i32,
+        builder_rf_per_skipped: 50i32,
+        builder_rf_per_entity: 5_000i32,
+        builder_rf_per_player: 40_000i32,
+        dimension_cost_factor: 5.0f64,
+        te_mode: .Blacklist,
+        te_list: "",
+        max_space_chamber_dim: 128i32,
+        void_card_factor: 0.5f64,
+        silk_card_factor: 3.0f64,
+        fortune_card_factor: 2.0f64,
+        quarry_replace: "minecraft:dirt",
+        quarry_chunkloads: true,
+        shape_card_allowed: true,
+        quarry_allowed: true,
+        clearing_quarry_allowed: true,
+        quarry_base_speed: 8i32,
+        quarry_infusion_speed: 20i32,
+        quarry_tile_entities: true,
+        max_builder_offset: 260i32,
+        max_builder_dim: 512i32,
+        old_sphere_cylinder: false,
+        collect_timer: 10i32,
+        collect_rf_per_item: 20i32,
+        collect_rf_per_xp: 2.0f64,
+        collect_rf_per_tick_area: 0.5f64,
+        show_progress_hud: true,
+        shield_max_rf: 200_000i32,
+        shield_rf_per_tick: 5_000i32,
+        shield_max_size: 256i32,
+        max_shield_offset: 128i32,
+        max_shield_dim: 256i32,
+        max_disjoint_shield_dist: 64i32,
+        shield_rf_base: 8i32,
+        shield_rf_camo: 2i32,
+        shield_rf_shield: 2i32,
+        shield_rf_damage: 1_000i32,
+        shield_rf_damage_player: 2_000i32,
+        shield_damage: 5.0f64,
+        allow_invisible_shield: true,
+        shards_per_looting_kill: 2i32,
+        looting_kill_bonus: 3i32,
+        scanner_max_rf: 500_000i32,
+        scanner_rf_per_tick: 20_000i32,
+        scanner_use_per_tick: 1_000i32,
+        projector_max_rf: 500_000i32,
+        projector_rf_per_tick: 10_000i32,
+        projector_use_per_tick: 1_000i32,
+        max_scanner_offset: 2048i32,
+        max_scanner_dim: 512i32,
+        surface_area_per_tick: 32_768i32,
+        base_projector_volume: 0.4f64,
+        mover_max_rf: 100_000i32,
+        mover_rf_per_tick: 1_000i32,
+        mover_rf_per_move: 1_000i32,
+        vehicle_control_rf: 0i32,
+        vehicle_status_rf: 2i32,
+    }
+}
+
+/// Returns a deep copy of `c`.
+pub fn RftbConfig.clone_cfg(c: RftbConfig) -> RftbConfig {
+    RftbConfig {
+        free_energy: c.free_energy,
+        builder_max_rf: c.builder_max_rf,
+        builder_rf_per_tick: c.builder_rf_per_tick,
+        builder_rf_per_op: c.builder_rf_per_op,
+        builder_rf_per_liquid: c.builder_rf_per_liquid,
+        builder_rf_per_quarry: c.builder_rf_per_quarry,
+        builder_rf_per_skipped: c.builder_rf_per_skipped,
+        builder_rf_per_entity: c.builder_rf_per_entity,
+        builder_rf_per_player: c.builder_rf_per_player,
+        dimension_cost_factor: c.dimension_cost_factor,
+        te_mode: c.te_mode,
+        te_list: c.te_list.clone(),
+        max_space_chamber_dim: c.max_space_chamber_dim,
+        void_card_factor: c.void_card_factor,
+        silk_card_factor: c.silk_card_factor,
+        fortune_card_factor: c.fortune_card_factor,
+        quarry_replace: c.quarry_replace.clone(),
+        quarry_chunkloads: c.quarry_chunkloads,
+        shape_card_allowed: c.shape_card_allowed,
+        quarry_allowed: c.quarry_allowed,
+        clearing_quarry_allowed: c.clearing_quarry_allowed,
+        quarry_base_speed: c.quarry_base_speed,
+        quarry_infusion_speed: c.quarry_infusion_speed,
+        quarry_tile_entities: c.quarry_tile_entities,
+        max_builder_offset: c.max_builder_offset,
+        max_builder_dim: c.max_builder_dim,
+        old_sphere_cylinder: c.old_sphere_cylinder,
+        collect_timer: c.collect_timer,
+        collect_rf_per_item: c.collect_rf_per_item,
+        collect_rf_per_xp: c.collect_rf_per_xp,
+        collect_rf_per_tick_area: c.collect_rf_per_tick_area,
+        show_progress_hud: c.show_progress_hud,
+        shield_max_rf: c.shield_max_rf,
+        shield_rf_per_tick: c.shield_rf_per_tick,
+        shield_max_size: c.shield_max_size,
+        max_shield_offset: c.max_shield_offset,
+        max_shield_dim: c.max_shield_dim,
+        max_disjoint_shield_dist: c.max_disjoint_shield_dist,
+        shield_rf_base: c.shield_rf_base,
+        shield_rf_camo: c.shield_rf_camo,
+        shield_rf_shield: c.shield_rf_shield,
+        shield_rf_damage: c.shield_rf_damage,
+        shield_rf_damage_player: c.shield_rf_damage_player,
+        shield_damage: c.shield_damage,
+        allow_invisible_shield: c.allow_invisible_shield,
+        shards_per_looting_kill: c.shards_per_looting_kill,
+        looting_kill_bonus: c.looting_kill_bonus,
+        scanner_max_rf: c.scanner_max_rf,
+        scanner_rf_per_tick: c.scanner_rf_per_tick,
+        scanner_use_per_tick: c.scanner_use_per_tick,
+        projector_max_rf: c.projector_max_rf,
+        projector_rf_per_tick: c.projector_rf_per_tick,
+        projector_use_per_tick: c.projector_use_per_tick,
+        max_scanner_offset: c.max_scanner_offset,
+        max_scanner_dim: c.max_scanner_dim,
+        surface_area_per_tick: c.surface_area_per_tick,
+        base_projector_volume: c.base_projector_volume,
+        mover_max_rf: c.mover_max_rf,
+        mover_rf_per_tick: c.mover_rf_per_tick,
+        mover_rf_per_move: c.mover_rf_per_move,
+        vehicle_control_rf: c.vehicle_control_rf,
+        vehicle_status_rf: c.vehicle_status_rf,
+    }
+}
+
+/// Returns effective energy cost (`0` when `cfg.free_energy` is `true`, otherwise `max(0, raw)`).
+@budget(max_heap_allocs: 0)
+pub fn effective_rf(cfg: RftbConfig, raw: i64) -> i64 {
+    if cfg.free_energy || raw <= 0i64 { 0i64 } else { raw }
+}
+
+/// Returns `(max_blocks, max_rf, rf_per_tick, dmg_factor, cost_factor)` for a Shield Projector tier `1..=4`.
+@budget(max_heap_allocs: 0)
+pub fn shield_tier_stats(cfg: RftbConfig, tier: u8) -> (i32, i64, i64, f64, f64) {
+    let bs: i64 = cfg.shield_max_size.to_i64()
+    let mr: i64 = cfg.shield_max_rf.to_i64()
+    let rt: i64 = cfg.shield_rf_per_tick.to_i64()
+    match tier {
+        2u8 => (clamp_i64(bs * 4i64, 1i64, 65536i64).to_i32(), mr, rt, 1.0f64, 1.0f64),
+        3u8 => (clamp_i64(bs * 16i64, 1i64, 65536i64).to_i32(), mr * 3i64, rt * 2i64, 4.0f64, 2.0f64),
+        4u8 => (clamp_i64(bs * 128i64, 1i64, 65536i64).to_i32(), mr * 6i64, rt * 6i64, 4.0f64, 2.0f64),
+        _ => (clamp_i64(bs, 1i64, 65536i64).to_i32(), mr, rt, 1.0f64, 1.0f64),
+    }
+}
+
+/// Returns the base FE cost per block for `ct`.
+@budget(max_heap_allocs: 0)
+pub fn card_base_rf(cfg: RftbConfig, ct: CardType) -> i64 {
+    let raw: i64 = match ct {
+        .Shape => cfg.builder_rf_per_op.to_i64(),
+        .Space => cfg.builder_rf_per_op.to_i64(),
+        .Void => (cfg.builder_rf_per_quarry.to_f64() * cfg.void_card_factor).to_i64(),
+        .Quarry => cfg.builder_rf_per_quarry.to_i64(),
+        .QuarryClear => cfg.builder_rf_per_quarry.to_i64(),
+        .QuarrySilk => (cfg.builder_rf_per_quarry.to_f64() * cfg.silk_card_factor).to_i64(),
+        .QuarryClearSilk => (cfg.builder_rf_per_quarry.to_f64() * cfg.silk_card_factor).to_i64(),
+        .QuarryFortune => (cfg.builder_rf_per_quarry.to_f64() * cfg.fortune_card_factor).to_i64(),
+        .QuarryClearFortune => (cfg.builder_rf_per_quarry.to_f64() * cfg.fortune_card_factor).to_i64(),
+        .Pump => cfg.builder_rf_per_liquid.to_i64(),
+        .PumpClear => cfg.builder_rf_per_liquid.to_i64(),
+        .Liquid => cfg.builder_rf_per_liquid.to_i64(),
+        .None => 0i64,
+    }
+    effective_rf(cfg, raw)
+}
+
+priv fn parse_i32(raw: str, fallback: i32, lo: i32, hi: i32) -> i32 {
+    let s: str = raw.trim()
+    if s.is_empty() { return fallback }
+    let v: i64 = std.num.parse_i64(s) ?? (return fallback)
+    clamp_i64(v, lo.to_i64(), hi.to_i64()).to_i32()
+}
+
+priv fn parse_f64(raw: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    let s: str = raw.trim()
+    if s.is_empty() { return fallback }
+    let v: f64 = std.num.parse_f64(s) ?? (return fallback)
+    if !(v >= lo && v <= hi) {
+        if v < lo { return lo }
+        if v > hi { return hi }
+        return fallback
+    }
+    v
+}
+
+priv fn parse_bool(raw: str, fallback: bool) -> bool {
+    let s: str = raw.trim()
+    if s == "true" || s == "1" { return true }
+    if s == "false" || s == "0" { return false }
+    fallback
+}
+
+priv fn parse_te_mode(raw: str, fallback: TeMode) -> TeMode {
+    let s: str = raw.trim()
+    if s == "MOVE_FORBIDDEN" || s == "forbidden" { return .Forbidden }
+    if s == "MOVE_WHITELIST" || s == "whitelist" { return .Whitelist }
+    if s == "MOVE_BLACKLIST" || s == "blacklist" { return .Blacklist }
+    if s == "MOVE_ALLOWED" || s == "allowed" { return .Allowed }
+    fallback
+}
+
+priv fn te_mode_str(m: TeMode) -> str {
+    match m {
+        .Forbidden => "MOVE_FORBIDDEN",
+        .Whitelist => "MOVE_WHITELIST",
+        .Blacklist => "MOVE_BLACKLIST",
+        .Allowed => "MOVE_ALLOWED",
+    }
+}
+
+priv fn bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Loads `RftbConfig` from Marrow's `.bcfg` store, falling back to upstream defaults.
+pub fn load_config() -> RftbConfig needs { marrow.Save } {
+    let d: RftbConfig = RftbConfig.default()
+    let qr: str = marrow.Save.cfg_get("rftoolsbuilder.builder.quarryReplace", d.quarry_replace)
+    let qr_clean: str = if qr.trim().is_empty() { "minecraft:dirt" } else { qr.trim() }
+    RftbConfig {
+        free_energy: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.general.freeEnergy", ""), d.free_energy),
+        builder_max_rf: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderMaxRF", ""), d.builder_max_rf, 0i32, CFG_INT_MAX),
+        builder_rf_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderRFPerTick", ""), d.builder_rf_per_tick, 0i32, CFG_INT_MAX),
+        builder_rf_per_op: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderRfPerOperation", ""), d.builder_rf_per_op, 0i32, CFG_INT_MAX),
+        builder_rf_per_liquid: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderRfPerLiquid", ""), d.builder_rf_per_liquid, 0i32, CFG_INT_MAX),
+        builder_rf_per_quarry: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderRfPerQuarry", ""), d.builder_rf_per_quarry, 0i32, CFG_INT_MAX),
+        builder_rf_per_skipped: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderRfPerSkipped", ""), d.builder_rf_per_skipped, 0i32, CFG_INT_MAX),
+        builder_rf_per_entity: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderRfPerEntity", ""), d.builder_rf_per_entity, 0i32, CFG_INT_MAX),
+        builder_rf_per_player: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.builderRfPerPlayer", ""), d.builder_rf_per_player, 0i32, CFG_INT_MAX),
+        dimension_cost_factor: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.builder.dimensionCostFactor", ""), d.dimension_cost_factor, 0.0f64, 1_000_000.0f64),
+        te_mode: parse_te_mode(marrow.Save.cfg_get("rftoolsbuilder.builder.tileEntityMode", ""), d.te_mode),
+        te_list: marrow.Save.cfg_get("rftoolsbuilder.builder.blackWhiteListedBlocks", ""),
+        max_space_chamber_dim: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.maxSpaceChamberDimension", ""), d.max_space_chamber_dim, 3i32, 512i32),
+        void_card_factor: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.builder.voidShapeCardFactor", ""), d.void_card_factor, 0.0f64, 1_000_000.0f64),
+        silk_card_factor: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.builder.silkquarryShapeCardFactor", ""), d.silk_card_factor, 0.0f64, 1_000_000.0f64),
+        fortune_card_factor: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.builder.fortunequarryShapeCardFactor", ""), d.fortune_card_factor, 0.0f64, 1_000_000.0f64),
+        quarry_replace: qr_clean,
+        quarry_chunkloads: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.builder.quarryChunkloads", ""), d.quarry_chunkloads),
+        shape_card_allowed: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.builder.shapeCardAllowed", ""), d.shape_card_allowed),
+        quarry_allowed: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.builder.quarryAllowed", ""), d.quarry_allowed),
+        clearing_quarry_allowed: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.builder.clearingQuarryAllowed", ""), d.clearing_quarry_allowed),
+        quarry_base_speed: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.quarryBaseSpeed", ""), d.quarry_base_speed, 1i32, 256i32),
+        quarry_infusion_speed: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.quarryInfusionSpeedFactor", ""), d.quarry_infusion_speed, 0i32, 256i32),
+        quarry_tile_entities: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.builder.quarryTileEntities", ""), d.quarry_tile_entities),
+        max_builder_offset: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.maxBuilderOffset", ""), d.max_builder_offset, 0i32, 2048i32),
+        max_builder_dim: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.maxBuilderDimension", ""), d.max_builder_dim, 1i32, 512i32),
+        old_sphere_cylinder: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.builder.oldSphereCylinderShape", ""), d.old_sphere_cylinder),
+        collect_timer: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.collectTimer", ""), d.collect_timer, 1i32, 1200i32),
+        collect_rf_per_item: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.builder.collectRFPerItem", ""), d.collect_rf_per_item, 0i32, CFG_INT_MAX),
+        collect_rf_per_xp: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.builder.collectRFPerXP", ""), d.collect_rf_per_xp, 0.0f64, 1_000_000.0f64),
+        collect_rf_per_tick_area: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.builder.collectRFPerTickPerArea", ""), d.collect_rf_per_tick_area, 0.0f64, 1_000_000.0f64),
+        show_progress_hud: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.builder.showProgressHud", ""), d.show_progress_hud),
+        shield_max_rf: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldMaxRF", ""), d.shield_max_rf, 0i32, CFG_INT_MAX),
+        shield_rf_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldRFPerTick", ""), d.shield_rf_per_tick, 0i32, CFG_INT_MAX),
+        shield_max_size: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldMaxSize", ""), d.shield_max_size, 1i32, 65536i32),
+        max_shield_offset: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.maxShieldOffset", ""), d.max_shield_offset, 0i32, 512i32),
+        max_shield_dim: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.maxShieldDimension", ""), d.max_shield_dim, 1i32, 256i32),
+        max_disjoint_shield_dist: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.maxDisjointShieldDistance", ""), d.max_disjoint_shield_dist, 0i32, 512i32),
+        shield_rf_base: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldRfBase", ""), d.shield_rf_base, 0i32, CFG_INT_MAX),
+        shield_rf_camo: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldRfCamo", ""), d.shield_rf_camo, 0i32, CFG_INT_MAX),
+        shield_rf_shield: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldRfShield", ""), d.shield_rf_shield, 0i32, CFG_INT_MAX),
+        shield_rf_damage: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldRfDamage", ""), d.shield_rf_damage, 0i32, CFG_INT_MAX),
+        shield_rf_damage_player: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldRfDamagePlayer", ""), d.shield_rf_damage_player, 0i32, CFG_INT_MAX),
+        shield_damage: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.shield.shieldDamage", ""), d.shield_damage, 0.0f64, 1_000_000.0f64),
+        allow_invisible_shield: parse_bool(marrow.Save.cfg_get("rftoolsbuilder.shield.allowInvisibleShield", ""), d.allow_invisible_shield),
+        shards_per_looting_kill: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.shardsPerLootingKill", ""), d.shards_per_looting_kill, 0i32, 256i32),
+        looting_kill_bonus: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.shield.lootingKillBonus", ""), d.looting_kill_bonus, 0i32, 256i32),
+        scanner_max_rf: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.scannerMaxRF", ""), d.scanner_max_rf, 0i32, CFG_INT_MAX),
+        scanner_rf_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.scannerRFPerTick", ""), d.scanner_rf_per_tick, 0i32, CFG_INT_MAX),
+        scanner_use_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.scannerUsePerTick", ""), d.scanner_use_per_tick, 0i32, CFG_INT_MAX),
+        projector_max_rf: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.projectorMaxRF", ""), d.projector_max_rf, 0i32, CFG_INT_MAX),
+        projector_rf_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.projectorRFPerTick", ""), d.projector_rf_per_tick, 0i32, CFG_INT_MAX),
+        projector_use_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.projectorUsePerTick", ""), d.projector_use_per_tick, 0i32, CFG_INT_MAX),
+        max_scanner_offset: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.maxScannerOffset", ""), d.max_scanner_offset, 0i32, 4096i32),
+        max_scanner_dim: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.maxScannerDimension", ""), d.max_scanner_dim, 1i32, 512i32),
+        surface_area_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.scanner.surfaceAreaPerTick", ""), d.surface_area_per_tick, 64i32, 262_144i32),
+        base_projector_volume: parse_f64(marrow.Save.cfg_get("rftoolsbuilder.scanner.baseProjectorVolume", ""), d.base_projector_volume, 0.0f64, 1.0f64),
+        mover_max_rf: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.mover.moverControllerMaxRF", ""), d.mover_max_rf, 0i32, CFG_INT_MAX),
+        mover_rf_per_tick: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.mover.moverControllerRFPerTick", ""), d.mover_rf_per_tick, 0i32, CFG_INT_MAX),
+        mover_rf_per_move: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.mover.rfPerMove", ""), d.mover_rf_per_move, 0i32, CFG_INT_MAX),
+        vehicle_control_rf: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.mover.vehicleControlRFPerTick", ""), d.vehicle_control_rf, 0i32, CFG_INT_MAX),
+        vehicle_status_rf: parse_i32(marrow.Save.cfg_get("rftoolsbuilder.mover.vehicleStatusRFPerTick", ""), d.vehicle_status_rf, 0i32, CFG_INT_MAX),
+    }
+}
+
+/// Persists `c` into Marrow's `.bcfg` store.
+pub fn save_config(c: RftbConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set("rftoolsbuilder.general.freeEnergy", bool_str(c.free_energy))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderMaxRF", "${c.builder_max_rf}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderRFPerTick", "${c.builder_rf_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderRfPerOperation", "${c.builder_rf_per_op}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderRfPerLiquid", "${c.builder_rf_per_liquid}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderRfPerQuarry", "${c.builder_rf_per_quarry}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderRfPerSkipped", "${c.builder_rf_per_skipped}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderRfPerEntity", "${c.builder_rf_per_entity}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.builderRfPerPlayer", "${c.builder_rf_per_player}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.tileEntityMode", te_mode_str(c.te_mode))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.blackWhiteListedBlocks", c.te_list)
+    marrow.Save.cfg_set("rftoolsbuilder.builder.maxSpaceChamberDimension", "${c.max_space_chamber_dim}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.quarryReplace", c.quarry_replace)
+    marrow.Save.cfg_set("rftoolsbuilder.builder.quarryChunkloads", bool_str(c.quarry_chunkloads))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.shapeCardAllowed", bool_str(c.shape_card_allowed))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.quarryAllowed", bool_str(c.quarry_allowed))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.clearingQuarryAllowed", bool_str(c.clearing_quarry_allowed))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.quarryBaseSpeed", "${c.quarry_base_speed}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.quarryInfusionSpeedFactor", "${c.quarry_infusion_speed}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.quarryTileEntities", bool_str(c.quarry_tile_entities))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.maxBuilderOffset", "${c.max_builder_offset}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.maxBuilderDimension", "${c.max_builder_dim}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.oldSphereCylinderShape", bool_str(c.old_sphere_cylinder))
+    marrow.Save.cfg_set("rftoolsbuilder.builder.collectTimer", "${c.collect_timer}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.collectRFPerItem", "${c.collect_rf_per_item}")
+    marrow.Save.cfg_set("rftoolsbuilder.builder.showProgressHud", bool_str(c.show_progress_hud))
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldMaxRF", "${c.shield_max_rf}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldRFPerTick", "${c.shield_rf_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldMaxSize", "${c.shield_max_size}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.maxShieldOffset", "${c.max_shield_offset}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.maxShieldDimension", "${c.max_shield_dim}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.maxDisjointShieldDistance", "${c.max_disjoint_shield_dist}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldRfBase", "${c.shield_rf_base}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldRfCamo", "${c.shield_rf_camo}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldRfShield", "${c.shield_rf_shield}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldRfDamage", "${c.shield_rf_damage}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shieldRfDamagePlayer", "${c.shield_rf_damage_player}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.allowInvisibleShield", bool_str(c.allow_invisible_shield))
+    marrow.Save.cfg_set("rftoolsbuilder.shield.shardsPerLootingKill", "${c.shards_per_looting_kill}")
+    marrow.Save.cfg_set("rftoolsbuilder.shield.lootingKillBonus", "${c.looting_kill_bonus}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.scannerMaxRF", "${c.scanner_max_rf}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.scannerRFPerTick", "${c.scanner_rf_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.scannerUsePerTick", "${c.scanner_use_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.projectorMaxRF", "${c.projector_max_rf}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.projectorRFPerTick", "${c.projector_rf_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.projectorUsePerTick", "${c.projector_use_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.maxScannerOffset", "${c.max_scanner_offset}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.maxScannerDimension", "${c.max_scanner_dim}")
+    marrow.Save.cfg_set("rftoolsbuilder.scanner.surfaceAreaPerTick", "${c.surface_area_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.mover.moverControllerMaxRF", "${c.mover_max_rf}")
+    marrow.Save.cfg_set("rftoolsbuilder.mover.moverControllerRFPerTick", "${c.mover_rf_per_tick}")
+    marrow.Save.cfg_set("rftoolsbuilder.mover.rfPerMove", "${c.mover_rf_per_move}")
+    marrow.Save.cfg_set("rftoolsbuilder.mover.vehicleControlRFPerTick", "${c.vehicle_control_rf}")
+    marrow.Save.cfg_set("rftoolsbuilder.mover.vehicleStatusRFPerTick", "${c.vehicle_status_rf}")
+}

@@ -1,0 +1,664 @@
+namespace rftoolsbuilder
+
+// Comprehensive unit, property, `@budget(max_heap_allocs: 0)`, codec/corruption,
+// 17-recipe, 500-step randomized conservation fuzz, `SimHost` subsystem, and
+// anti-exploit `NetC2s` tests for RFTools Builder.
+
+priv const T_AIR: u32 = 0u32
+priv const T_STONE: u32 = 1u32
+priv const T_DIRT: u32 = 2u32
+priv const T_COBBLE: u32 = 3u32
+priv const T_BEDROCK: u32 = 4u32
+priv const T_CHEST: u32 = 5u32
+priv const T_WATER: u32 = 6u32
+priv const T_LAVA: u32 = 7u32
+priv const T_ORE: u32 = 8u32
+priv const T_BUILDER: u32 = 9u32
+priv const T_SUP_OK: u32 = 10u32
+priv const T_SUP_WARN: u32 = 11u32
+priv const T_SUP_ERR: u32 = 12u32
+priv const T_SC: u32 = 13u32
+priv const T_SCC: u32 = 14u32
+priv const T_TMPL_BLUE: u32 = 15u32
+priv const T_TMPL_RED: u32 = 16u32
+priv const T_SH_TR: u32 = 17u32
+priv const T_SH_SO: u32 = 18u32
+priv const T_INV_MOV: u32 = 19u32
+
+priv fn t_reg(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    sid: u32,
+    name: str,
+    block_id: str,
+    item_id: str,
+    flags: u32,
+    hardness: f32,
+    fluid_id: str,
+    meta_flags: u8,
+) {
+    let cube: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let none: [f32; 0] = []
+    if fluid_id.is_empty() && sid != T_AIR {
+        marrow.sim_register_block_state(sim, sid, name, true, flags, hardness, cube)
+    } else {
+        marrow.sim_register_block_state(sim, sid, name, true, flags, hardness, none)
+    }
+    let bh: u64 = id_hash(block_id)
+    let ih: u64 = if item_id.is_empty() { 0u64 } else { id_hash(item_id) }
+    let fh: u64 = if fluid_id.is_empty() { 0u64 } else { id_hash(fluid_id) }
+    marrow.sim_set_block_meta(sim, sid, .Some(marrow.BlockMeta {
+        block_hash: bh,
+        block_item_hash: ih,
+        clone_item_hash: ih,
+        fluid_hash: fh,
+        fluid_bucket_hash: 0u64,
+        host_state_id: sid,
+        light_emission: 0u8,
+        flags: meta_flags,
+    }))
+    if ih != 0u64 {
+        marrow.sim_set_item_to_block(sim, ih, sid)
+    }
+}
+
+priv fn t_setup_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let k: u32 = marrow.BLOCK_KNOWN
+    let solid: u32 = k | marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES
+    t_reg(sim, T_AIR, "minecraft:air", "minecraft:air", "", k | marrow.BLOCK_AIR | marrow.BLOCK_REPLACEABLE, 0.0f32, "", 0u8)
+    t_reg(sim, T_STONE, "minecraft:stone", "minecraft:stone", "minecraft:stone", solid, 1.5f32, "", 0u8)
+    t_reg(sim, T_DIRT, "minecraft:dirt", "minecraft:dirt", "minecraft:dirt", solid, 0.5f32, "", 0u8)
+    t_reg(sim, T_COBBLE, "minecraft:cobblestone", "minecraft:cobblestone", "minecraft:cobblestone", solid, 2.0f32, "", 0u8)
+    t_reg(sim, T_BEDROCK, "minecraft:bedrock", "minecraft:bedrock", "minecraft:bedrock", solid, -1.0f32, "", 0u8)
+    t_reg(sim, T_CHEST, "minecraft:chest", "minecraft:chest", "minecraft:chest", k | marrow.BLOCK_ENTITY, 2.5f32, "", 0u8)
+    t_reg(sim, T_WATER, "minecraft:water[level=0]", "minecraft:water", "", k | marrow.BLOCK_REPLACEABLE | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_SOURCE, 100.0f32, "minecraft:water", marrow.BLOCK_META_HAS_FLUID | marrow.BLOCK_META_FLUID_SOURCE)
+    t_reg(sim, T_LAVA, "minecraft:lava[level=0]", "minecraft:lava", "", k | marrow.BLOCK_REPLACEABLE | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_SOURCE, 100.0f32, "minecraft:lava", marrow.BLOCK_META_HAS_FLUID | marrow.BLOCK_META_FLUID_SOURCE)
+    t_reg(sim, T_ORE, "minecraft:diamond_ore", "minecraft:diamond_ore", "minecraft:diamond_ore", solid, 3.0f32, "", 0u8)
+    t_reg(sim, T_BUILDER, "rftoolsbuilder:builder[facing=north]", "rftoolsbuilder:builder", "rftoolsbuilder:builder", solid, 2.0f32, "", 0u8)
+    t_reg(sim, T_SUP_OK, "rftoolsbuilder:support_block[status=ok]", "rftoolsbuilder:support_block", "", k | marrow.BLOCK_REPLACEABLE, 0.0f32, "", 0u8)
+    t_reg(sim, T_SUP_WARN, "rftoolsbuilder:support_block[status=warn]", "rftoolsbuilder:support_block", "", k | marrow.BLOCK_REPLACEABLE, 0.0f32, "", 0u8)
+    t_reg(sim, T_SUP_ERR, "rftoolsbuilder:support_block[status=error]", "rftoolsbuilder:support_block", "", k | marrow.BLOCK_REPLACEABLE, 0.0f32, "", 0u8)
+    t_reg(sim, T_SC, "rftoolsbuilder:space_chamber", "rftoolsbuilder:space_chamber", "rftoolsbuilder:space_chamber", k, 2.0f32, "", 0u8)
+    t_reg(sim, T_SCC, "rftoolsbuilder:space_chamber_controller", "rftoolsbuilder:space_chamber_controller", "rftoolsbuilder:space_chamber_controller", k, 2.0f32, "", 0u8)
+    t_reg(sim, T_TMPL_BLUE, "rftoolsbuilder:blue_shield_template_block", "rftoolsbuilder:blue_shield_template_block", "rftoolsbuilder:blue_shield_template_block", k, 0.3f32, "", 0u8)
+    t_reg(sim, T_TMPL_RED, "rftoolsbuilder:red_shield_template_block", "rftoolsbuilder:red_shield_template_block", "rftoolsbuilder:red_shield_template_block", k, 0.3f32, "", 0u8)
+    t_reg(sim, T_SH_TR, "rftoolsbuilder:shielding_translucent", "rftoolsbuilder:shielding_translucent", "", k, -1.0f32, "", 0u8)
+    t_reg(sim, T_SH_SO, "rftoolsbuilder:shielding_solid", "rftoolsbuilder:shielding_solid", "", k, -1.0f32, "", 0u8)
+    t_reg(sim, T_INV_MOV, "rftoolsbuilder:invisible_mover", "rftoolsbuilder:invisible_mover", "", k, -1.0f32, "", 0u8)
+}
+
+priv fn t_make_card(path: str, cd: ShapeCardData) -> SavedStack {
+    let enc: Vec<u8> = encode_shape_card(cd)
+    let empty: [u8; 0] = []
+    let mcp1: Vec<u8> = mcp1_set_key(empty, COMP_SHAPECARD, enc.view_of(), false, 0i64, 0i64) ?? Vec.new<u8>()
+    SavedStack { item_hash: rftb_hash(path), count: 1u32, meta_id: 0u32, mcp1: move mcp1 }
+}
+
+test "content_pack_builds_with_exact_counts" {
+    let pack: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut pack)
+    let .Ok { value: raw } = content.ContentPackBuilder.finish_checked(move pack) else {
+        assert false
+        return
+    }
+    assert content.verify_digest(raw.view_of()) is .Ok { .. }
+    assert content.count_of(raw.view_of(), content.TBL_BLOCK) == 27u32
+    assert content.count_of(raw.view_of(), content.TBL_ITEM) == 43u32
+    assert content.count_of(raw.view_of(), content.TBL_CREATIVE_TAB) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_SOUND) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_KEYBIND) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_STATE_PROP) == 6u32
+}
+
+test "all_16_shapes_solid_hollow_composition_and_scan" {
+    // Exact Box counts: 5x5x5 solid = 125, hollow = 125 - 27 = 98.
+    assert count_prim_blocks(.Box, true, pos3(5i32, 5i32, 5i32), 10000u64) == 125i64
+    assert count_prim_blocks(.Box, false, pos3(5i32, 5i32, 5i32), 10000u64) == 98i64
+    assert count_prim_blocks(.Box, false, pos3(2i32, 2i32, 2i32), 10000u64) == 8i64
+
+    // Every primitive shape produces non-empty solid & hollow with hollow <= solid.
+    let prims: [ShapeKind; 14] = [
+        .Box, .TopDome, .BottomDome, .Sphere, .Cylinder, .CappedCylinder,
+        .Prism, .Torus, .Heart, .Cone, .Arch, .GableRoof, .HexagonalPrism, .Wedge,
+    ]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let sk: ShapeKind = prims[i]
+        let d: Pos3 = if sk == .Torus { pos3(13i32, 7i32, 13i32) } else { pos3(9i32, 9i32, 9i32) }
+        let sc: i64 = count_prim_blocks(sk, true, d, 10000u64)
+        let hc: i64 = count_prim_blocks(sk, false, d, 10000u64)
+        assert sc > 0i64
+        assert hc > 0i64
+        assert hc <= sc
+        i += 1u64
+    }
+
+    // Open-ended hollow Cylinder has strictly fewer blocks than hollow CappedCylinder.
+    let cyl_h: i64 = count_prim_blocks(.Cylinder, false, pos3(9i32, 7i32, 9i32), 10000u64)
+    let cap_h: i64 = count_prim_blocks(.CappedCylinder, false, pos3(9i32, 7i32, 9i32), 10000u64)
+    assert cyl_h < cap_h
+
+    // TopDome and BottomDome are symmetric on odd dimensions.
+    let td: i64 = count_prim_blocks(.TopDome, true, pos3(9i32, 9i32, 9i32), 10000u64)
+    let bd: i64 = count_prim_blocks(.BottomDome, true, pos3(9i32, 9i32, 9i32), 10000u64)
+    assert td == bd
+
+    // Composition: 5x5x5 solid Box minus 3x3x3 solid Box = 98.
+    let scans: Map<i32, ScanData> = Map.new<i32, ScanData>()
+    let comp: ShapeCardData = ShapeCardData.default()
+    comp.shape = .Composition
+    comp.solid = true
+    comp.dim = pos3(5i32, 5i32, 5i32)
+    comp.children.push(ShapeChild {
+        shape: .Box, solid: true, dim: pos3(5i32, 5i32, 5i32), offset: pos3(0i32, 0i32, 0i32),
+        scan_id: 0i32, modifier: ShapeModifier { op: .Union, flip_y: false, rot: .None },
+        ghost_item_hash: id_hash("minecraft:stone"),
+    })
+    comp.children.push(ShapeChild {
+        shape: .Box, solid: true, dim: pos3(3i32, 3i32, 3i32), offset: pos3(0i32, 0i32, 0i32),
+        scan_id: 0i32, modifier: ShapeModifier { op: .Subtract, flip_y: false, rot: .None },
+        ghost_item_hash: 0u64,
+    })
+    let z: Pos3 = pos3(0i32, 0i32, 0i32)
+    assert !eval_shape_card(comp, scans, z, comp.dim, z, 0i32, 0i32, 0i32).hit
+    let corner_ev: ShapeEval = eval_shape_card(comp, scans, z, comp.dim, z, 2i32, 2i32, 2i32)
+    assert corner_ev.hit && corner_ev.ghost_item_hash == id_hash("minecraft:stone")
+
+    // Scan RLE: 2x2x2 with index 0 = stone (1), rest = air (0).
+    let rle: Vec<u8> = Vec.new<u8>()
+    let rv: u8 = 0u8; let rc: u8 = 0u8
+    rle_push(mut rle, mut rv, mut rc, 1u8)
+    let k: u64 = 0u64
+    while k < 7u64 { rle_push(mut rle, mut rv, mut rc, 0u8); k += 1u64 }
+    rle_flush(mut rle, mut rv, mut rc)
+    let pal: Vec<str> = Vec.new<str>()
+    pal.push("minecraft:stone")
+    scans.insert(1i32, ScanData { scan_id: 1i32, dirty_counter: 1u32, dim: pos3(2i32, 2i32, 2i32), palette: move pal, rle: move rle })
+    let sc_card: ShapeCardData = ShapeCardData.default()
+    sc_card.shape = .Scan; sc_card.solid = true; sc_card.scan_id = 1i32; sc_card.dim = pos3(2i32, 2i32, 2i32)
+    let mn: Pos3 = shape_min_corner(z, sc_card.dim, z)
+    let sev: ShapeEval = eval_shape_card(sc_card, scans, z, sc_card.dim, z, mn.x, mn.y, mn.z)
+    assert sev.hit && sev.scan_pal_1 == 1u8
+    assert !eval_shape_card(sc_card, scans, z, sc_card.dim, z, mn.x + 1i32, mn.y, mn.z).hit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_check(cfg: RftbConfig, sh: ShieldState, b: BuilderState) -> i64 {
+    let pf: PrimFormula = prim_formula_setup(.Sphere, pos3(0i32, 64i32, 0i32), pos3(9i32, 9i32, 9i32), pos3(0i32, 0i32, 0i32))
+    let hit: i64 = if prim_contains(pf, false, 0i32, 64i32, 0i32) { 1i64 } else { 0i64 }
+    let cnt: i64 = count_prim_blocks(.Arch, true, pos3(7i32, 7i32, 3i32), 1000u64)
+    let rf: i64 = shield_calc_rf_per_tick(cfg, sh)
+    let act: u8 = shield_eval_filters(sh.filters.view_of(), .Player, "Alice")
+    let idle: i64 = if builder_is_idle_fast(b, false) { 1i64 } else { 0i64 }
+    let (d, o) = corner_select_to_dim_offset(pos3(10i32, 64i32, -5i32), pos3(-3i32, 60i32, 2i32), pos3(4i32, 67i32, 9i32))
+    let _mn: Pos3 = shape_min_corner(pos3(10i32, 64i32, -5i32), d, o)
+    hit + cnt + rf + act.to_i64() + idle
+}
+
+test "hot_paths_zero_heap_allocs" {
+    let cfg: RftbConfig = RftbConfig.default()
+    let sh: ShieldState = ShieldState.new(2u8)
+    sh.composed = true; sh.active = true
+    sh.filters.push(ShieldFilter { kind: .Player, action: SHIELD_ACT_PASS, player_name: "Alice" })
+    sh.filters.push(ShieldFilter { kind: .All, action: SHIELD_ACT_SOLID | SHIELD_ACT_DAMAGE, player_name: "" })
+    let b: BuilderState = BuilderState.new()
+    let v: i64 = hot_path_zero_alloc_check(cfg, sh, b)
+    assert v > 0i64
+}
+
+test "corner_selection_anchor_and_rotation_exact" {
+    let b: Pos3 = pos3(-17i32, 64i32, 23i32)
+    let pairs: [(Pos3, Pos3); 4] = [
+        (pos3(-10i32, 60i32, 20i32), pos3(-6i32, 64i32, 24i32)), // odd 5x5x5
+        (pos3(-10i32, 60i32, 20i32), pos3(-7i32, 63i32, 23i32)), // even 4x4x4
+        (pos3(5i32, 70i32, -1i32), pos3(-2i32, 61i32, -8i32)),   // reversed & negative
+        (pos3(0i32, 0i32, 0i32), pos3(0i32, 0i32, 0i32)),        // 1x1x1
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (c1, c2) = pairs[i]
+        let (dim, off) = corner_select_to_dim_offset(b, c1, c2)
+        let mn: Pos3 = shape_min_corner(b, dim, off)
+        let mx: Pos3 = shape_max_corner_incl(b, dim, off)
+        assert mn.x == (if c1.x < c2.x { c1.x } else { c2.x })
+        assert mn.y == (if c1.y < c2.y { c1.y } else { c2.y })
+        assert mn.z == (if c1.z < c2.z { c1.z } else { c2.z })
+        assert mx.x == (if c1.x > c2.x { c1.x } else { c2.x })
+        assert mx.y == (if c1.y > c2.y { c1.y } else { c2.y })
+        assert mx.z == (if c1.z > c2.z { c1.z } else { c2.z })
+        i += 1u64
+    }
+
+    // Rotate 90 then 270 returns original coordinate.
+    let p: Pos3 = pos3(1i32, 2i32, 3i32)
+    let r1: Pos3 = rotate_rel_pos(p, 4i32, 6i32, .Rot90)
+    let r2: Pos3 = rotate_rel_pos(r1, 6i32, 4i32, .Rot270)
+    assert r2 == p
+
+    // All 4 facings x 4 anchors keep the Builder outside the chamber destination box.
+    let anchors: [AnchorMode; 4] = [.Sw, .Se, .Nw, .Ne]
+    let f: u8 = 2u8
+    while f <= 5u8 {
+        let a: u64 = 0u64
+        while a < 4u64 {
+            let off: Pos3 = position_chamber_box(f, pos3(3i32, 3i32, 5i32), anchors[a])
+            let mx: Pos3 = pos3(off.x + 2i32, off.y + 2i32, off.z + 4i32)
+            assert !boxes_overlap(off, mx, pos3(0i32, 0i32, 0i32), pos3(0i32, 0i32, 0i32))
+            a += 1u64
+        }
+        f += 1u8
+    }
+}
+
+test "codecs_mcp1_and_corrupt_world_save_rejection" {
+    // Two's complement extremes.
+    assert bits_i16(i16_bits(-32768i16)) == -32768i16
+    assert bits_i32(i32_bits(-2147483648i32)) == -2147483648i32
+    assert bits_i64(i64_bits(-9223372036854775807i64 - 1i64)) == (-9223372036854775807i64 - 1i64)
+    assert rgb_to_hex6(0x96FFC8u32) == "96FFC8"
+    assert parse_hex6("#96ffc8") == .Some(0x96FFC8u32)
+    assert parse_hex6("ZZZZZZ").is_none()
+
+    // ShapeCardData + MCP1 sibling preservation + energy.
+    let cd: ShapeCardData = ShapeCardData.default()
+    cd.shape = .HexagonalPrism; cd.solid = true; cd.dim = pos3(11i32, 7i32, 11i32); cd.offset = pos3(-4i32, 2i32, 9i32)
+    cd.void_mask = VOID_STONE | VOID_DIRT; cd.tag_matching = true
+    let enc: Vec<u8> = encode_shape_card(cd)
+    assert decode_shape_card(enc[0u64..(enc.len() - 1u64)]).is_none()
+    let empty: [u8; 0] = []
+    let m1: Vec<u8> = mcp1_set_key(empty, "other:tag", [1u8, 2u8, 3u8], false, 0i64, 0i64) ?? Vec.new<u8>()
+    let m2: Vec<u8> = mcp1_set_key(m1.view_of(), COMP_SHAPECARD, enc.view_of(), true, 50000i64, 200000i64) ?? Vec.new<u8>()
+    assert mcp1_get_key(m2.view_of(), "other:tag").is_some()
+    assert mcp1_get_key(m2.view_of(), component.KEY_ENERGY).is_some()
+    assert mcp1_get_key(m2.view_of(), component.KEY_BAR).is_some()
+    let dec_raw: Vec<u8> = mcp1_get_key(m2.view_of(), COMP_SHAPECARD) ?? Vec.new<u8>()
+    let .Some(cd2) = decode_shape_card(dec_raw.view_of()) else { assert false; return }
+    assert cd2.shape == .HexagonalPrism && cd2.solid && cd2.offset.x == -4i32 && cd2.void_mask == (VOID_STONE | VOID_DIRT)
+
+    // WorldData RFTW v1 roundtrip + checksum/truncation rejection.
+    let w: WorldData = WorldData.new()
+    w.next_channel = 3i32
+    w.chambers.insert(2i32, ChamberChannel { channel: 2i32, dim: -1i32, min_c: pos3(1i32, 2i32, 3i32), max_c: pos3(4i32, 5i32, 6i32), valid: true })
+    let bs: BuilderState = BuilderState.new()
+    bs.energy = 123456i64; bs.mode = .Swap; bs.hilight_mode = true
+    bs.slot_card = t_make_card(ITM_SHAPE_DEF, cd)
+    w.builders.insert(dpos(0i32, 10i32, 64i32, -10i32), move bs)
+    let sh: ShieldState = ShieldState.new(3u8)
+    sh.composed = true; sh.active = true; sh.color = 0xFF00AAu32
+    sh.blocks.push(RelShieldBlock { dx: 1i16, dy: 0i16, dz: 0i16, template_color: 0u8 })
+    sh.filters.push(ShieldFilter { kind: .Hostile, action: SHIELD_ACT_SOLID | SHIELD_ACT_DAMAGE, player_name: "" })
+    w.shields.insert(dpos(0i32, 0i32, 64i32, 0i32), move sh)
+
+    let blob: Vec<u8> = encode_world_data(w)
+    let .Some(w2) = decode_world_data(blob.view_of()) else { assert false; return }
+    assert w2.next_channel == 3i32
+    assert w2.shield_owner.lookup(dpos(0i32, 1i32, 64i32, 0i32)) == .Some(dpos(0i32, 0i32, 64i32, 0i32))
+    let .Some(bs2) = w2.builders.get_view(dpos(0i32, 10i32, 64i32, -10i32)) else { assert false; return }
+    assert bs2.energy == 123456i64 && bs2.mode == .Swap && bs2.hilight_mode
+    assert read_shape_card_saved(bs2.slot_card).shape == .HexagonalPrism
+
+    // Truncation and bit-flip must fail closed.
+    assert decode_world_data(blob[0u64..(blob.len() - 1u64)]).is_none()
+    let bad: Vec<u8> = Vec.with_capacity<u8>(blob.len())
+    let i: u64 = 0u64
+    while i < blob.len() { bad.push(blob[i]); i += 1u64 }
+    bad[10u64] = bad[10u64] ^ 0x01u8
+    assert decode_world_data(bad.view_of()).is_none()
+}
+
+priv fn cc(id: str) -> CraftCell { CraftCell { item_hash: id_hash(id), meta_id: 0u32 } }
+priv fn ccm(id: str, m: u32) -> CraftCell { CraftCell { item_hash: id_hash(id), meta_id: m } }
+
+test "all_17_copy_component_recipes_preserve_meta_and_remainders" {
+    let m: u32 = 77u32
+    let r: str = "minecraft:redstone"; let i: str = "minecraft:iron_ingot"
+    let g: str = "minecraft:glass"; let d: str = "minecraft:dirt"
+    let o: str = "minecraft:obsidian"; let s: str = "rftoolsbuilder:dimensionalshard"
+    let dia: str = "minecraft:diamond"; let bkt: str = "minecraft:bucket"
+
+    // 1. liquid (returns 2 empty buckets)
+    let g1: [CraftCell; 9] = [cc(r), cc("minecraft:water_bucket"), cc(r), cc(i), ccm("rftoolsbuilder:shape_card_def", m), cc(i), cc(r), cc("minecraft:lava_bucket"), cc(r)]
+    let .Some(m1) = eval_copy_recipe(rftb_hash("shape_card_liquid"), 3u8, 3u8, g1, craft_tag_flags_basic(g1)) else { assert false; return }
+    assert m1.out_hash == rftb_hash(ITM_SHAPE_LIQUID) && m1.out_meta == m
+    assert m1.remainders[1u64] == id_hash(bkt) && m1.remainders[7u64] == id_hash(bkt)
+    assert eval_copy_recipe(rftb_hash("shape_card_liquid"), 2u8, 2u8, g1, craft_tag_flags_basic(g1)).is_none()
+
+    // 2. pump
+    let g2: [CraftCell; 9] = [cc(r), cc("minecraft:water_bucket"), cc(r), cc(bkt), ccm("rftoolsbuilder:shape_card_def", m), cc(bkt), cc(r), cc("minecraft:lava_bucket"), cc(r)]
+    let .Some(m2) = eval_copy_recipe(rftb_hash("shape_card_pump"), 3u8, 3u8, g2, craft_tag_flags_basic(g2)) else { assert false; return }
+    assert m2.out_hash == rftb_hash(ITM_SHAPE_PUMP) && m2.out_meta == m && m2.remainders[1u64] == id_hash(bkt)
+
+    // 3-4, 6-7, 9-10, 12-13: 8 glass/dirt ring conversions
+    let rings: [(str, str, str, str); 8] = [
+        ("shape_card_pump_clear", g.clone(), "rftoolsbuilder:shape_card_pump", ITM_SHAPE_PUMP_CLEAR),
+        ("shape_card_pump_dirt", d.clone(), "rftoolsbuilder:shape_card_pump_clear", ITM_SHAPE_PUMP),
+        ("shape_card_quarry_clear", g.clone(), "rftoolsbuilder:shape_card_quarry", ITM_SHAPE_QUARRY_CLEAR),
+        ("shape_card_quarry_dirt", d.clone(), "rftoolsbuilder:shape_card_quarry_clear", ITM_SHAPE_QUARRY),
+        ("shape_card_quarry_clear_fortune", g.clone(), "rftoolsbuilder:shape_card_quarry_fortune", ITM_SHAPE_QUARRY_CLEAR_FORTUNE),
+        ("shape_card_quarry_fortune_dirt", d.clone(), "rftoolsbuilder:shape_card_quarry_clear_fortune", ITM_SHAPE_QUARRY_FORTUNE),
+        ("shape_card_quarry_clear_silk", g.clone(), "rftoolsbuilder:shape_card_quarry_silk", ITM_SHAPE_QUARRY_CLEAR_SILK),
+        ("shape_card_quarry_silk_dirt", d.clone(), "rftoolsbuilder:shape_card_quarry_clear_silk", ITM_SHAPE_QUARRY_SILK),
+    ]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let rid: str = rings[k].0.clone()
+        let mat: str = rings[k].1.clone()
+        let mid_id: str = rings[k].2.clone()
+        let out_p: str = rings[k].3.clone()
+        let gr: [CraftCell; 9] = [cc(mat), cc(mat), cc(mat), cc(mat), ccm(mid_id, m), cc(mat), cc(mat), cc(mat), cc(mat)]
+        let .Some(mr) = eval_copy_recipe(rftb_hash(rid), 3u8, 3u8, gr, craft_tag_flags_basic(gr)) else { assert false; return }
+        assert mr.out_hash == rftb_hash(out_p) && mr.out_meta == m
+        k += 1u64
+    }
+
+    // 5. quarry
+    let g5: [CraftCell; 9] = [cc(r), cc("minecraft:diamond_pickaxe"), cc(r), cc(i), ccm("rftoolsbuilder:shape_card_def", m), cc(i), cc(r), cc("minecraft:diamond_shovel"), cc(r)]
+    assert eval_copy_recipe(rftb_hash("shape_card_quarry"), 3u8, 3u8, g5, craft_tag_flags_basic(g5)).is_some()
+
+    // 8. fortune (mirrored!)
+    let g8: [CraftCell; 9] = [cc(s), cc("minecraft:ghast_tear"), cc(s), cc(dia), ccm("rftoolsbuilder:shape_card_quarry", m), cc("minecraft:emerald"), cc(s), cc(r), cc(s)]
+    assert eval_copy_recipe(rftb_hash("shape_card_quarry_fortune"), 3u8, 3u8, g8, craft_tag_flags_basic(g8)).is_some()
+
+    // 11. silk
+    let g11: [CraftCell; 9] = [cc(s), cc("minecraft:nether_star"), cc(s), cc(dia), ccm("rftoolsbuilder:shape_card_quarry", m), cc(dia), cc(s), cc(dia), cc(s)]
+    assert eval_copy_recipe(rftb_hash("shape_card_quarry_silk"), 3u8, 3u8, g11, craft_tag_flags_basic(g11)).is_some()
+
+    // 14. void
+    let bk: str = "minecraft:black_dye"
+    let g14: [CraftCell; 9] = [cc(bk), cc(o), cc(bk), cc(o), ccm("rftoolsbuilder:shape_card_def", m), cc(o), cc(bk), cc(o), cc(bk)]
+    assert eval_copy_recipe(rftb_hash("shape_card_void"), 3u8, 3u8, g14, craft_tag_flags_basic(g14)).is_some()
+
+    // 15-17. shield_block2..4 (4 mirrored!)
+    let rb: str = "minecraft:redstone_block"
+    let g15: [CraftCell; 9] = [cc(rb), cc(o), cc(rb), cc(o), ccm("rftoolsbuilder:shield_block1", m), cc(o), cc(rb), cc(o), cc(rb)]
+    let g16: [CraftCell; 9] = [cc(s), cc(o), cc(s), cc(o), ccm("rftoolsbuilder:shield_block2", m), cc(o), cc(s), cc(o), cc(s)]
+    let ns: str = "minecraft:nether_star"
+    let g17: [CraftCell; 9] = [cc(s), cc(o), cc(ns), cc(o), ccm("rftoolsbuilder:shield_block3", m), cc(o), cc(ns), cc(o), cc(s)]
+    assert eval_copy_recipe(rftb_hash("shield_block2"), 3u8, 3u8, g15, craft_tag_flags_basic(g15)).is_some()
+    assert eval_copy_recipe(rftb_hash("shield_block3"), 3u8, 3u8, g16, craft_tag_flags_basic(g16)).is_some()
+    let .Some(m17) = eval_copy_recipe(rftb_hash("shield_block4"), 3u8, 3u8, g17, craft_tag_flags_basic(g17)) else { assert false; return }
+    assert m17.out_hash == rftb_hash(BLK_SHIELD_4) && m17.out_meta == m
+}
+
+@overflow(wrap)
+priv fn lcg_next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+    seed
+}
+
+test "slot_click_conservation_fuzz_500_steps" {
+    let slots: Vec<SavedStack> = Vec.new<SavedStack>()
+    let h_a: u64 = id_hash("minecraft:stone")
+    let h_b: u64 = rftb_hash(ITM_SHAPE_DEF)
+    slots.push(SavedStack { item_hash: h_a, count: 50u32, meta_id: 0u32, mcp1: Vec.new<u8>() })
+    slots.push(SavedStack { item_hash: h_a, count: 30u32, meta_id: 1u32, mcp1: [9u8, 8u8] })
+    slots.push(SavedStack { item_hash: h_b, count: 1u32, meta_id: 2u32, mcp1: [7u8] })
+    slots.push(SavedStack.empty())
+    let cursor: SavedStack = SavedStack.empty()
+    let seed: u64 = 0xCAFE_BABE_1234u64
+
+    let step: u32 = 0u32
+    while step < 500u32 {
+        let r: u64 = lcg_next(mut seed)
+        let idx: u64 = (r >> 8u64) % 4u64
+        let ck: u8 = if ((r >> 16u64) & 1u64) == 0u64 { CLICK_LEFT } else { CLICK_RIGHT }
+        let allow: bool = ((r >> 17u64) & 3u64) != 0u64
+        let cap: u32 = if cursor.item_hash == h_b { 1u32 } else if ((r >> 19u64) & 1u64) == 0u64 { 16u32 } else { 64u32 }
+        let s: SavedStack = slots[idx].clone_stack()
+        click_slot_pair(mut s, mut cursor, ck, allow, cap)
+        slots[idx] = move s
+
+        // Verify exact totals of all 3 distinct (item, meta) species!
+        let ca0: u32 = 0u32; let ca1: u32 = 0u32; let cb: u32 = 0u32
+        let i: u64 = 0u64
+        while i < 4u64 {
+            if slots[i].item_hash == h_a && slots[i].mcp1.is_empty() { ca0 += slots[i].count }
+            else if slots[i].item_hash == h_a && slots[i].mcp1.len() == 2u64 { ca1 += slots[i].count }
+            else if slots[i].item_hash == h_b && slots[i].mcp1.len() == 1u64 { cb += slots[i].count }
+            i += 1u64
+        }
+        if cursor.item_hash == h_a && cursor.mcp1.is_empty() { ca0 += cursor.count }
+        else if cursor.item_hash == h_a && cursor.mcp1.len() == 2u64 { ca1 += cursor.count }
+        else if cursor.item_hash == h_b && cursor.mcp1.len() == 1u64 { cb += cursor.count }
+        assert ca0 == 50u32 && ca1 == 30u32 && cb == 1u32
+        step += 1u32
+    }
+}
+
+test "simhost_builder_build_void_quarry_pump_liquid_and_support" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        let bpos: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, T_BUILDER)
+
+        // Register a PortBus item chest above Builder with 30 stone.
+        assert marrow.WorldWrite.port_register(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        let ins: i64 = marrow.WorldWrite.port_insert(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:stone"), 0u32, 30i64, false)
+        assert ins == 30i64
+
+        // 1. Build a 3x3x3 hollow Box (26 blocks) at offset (0, 0, 5).
+        let cd: ShapeCardData = ShapeCardData.default()
+        cd.shape = .Box; cd.solid = false; cd.dim = pos3(3i32, 3i32, 3i32); cd.offset = pos3(0i32, 0i32, 5i32)
+        let bs: BuilderState = BuilderState.new()
+        bs.rs_mode = .Ignored
+        bs.energy = 100_000i64
+        bs.slot_card = t_make_card(ITM_SHAPE_DEF, cd)
+        bs.support_mode = true
+        let sids: [u32; 3] = ensure_support_sids(mut srv, mut cat)
+        builder_make_support(srv.cfg, srv.world.chambers, srv.world.scans, sids, mut cat, bpos, mut bs)
+        assert bs.support_placed.len() == 26u64
+        // 26-connected RMB flood-fill clears all 26 support blocks.
+        let rem_sup: u32 = remove_connected_support(mut cat, dpos(0i32, -1i32, 63i32, 4i32))
+        assert rem_sup == 26u32
+
+        let t: u32 = 0u32
+        while t < 10u32 && (bs.has_scan || t == 0u32) {
+            let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+            t += 1u32
+        }
+        assert !bs.has_scan
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 5i32) == T_AIR // hollow center!
+        assert marrow.WorldRead.get_block(0i32, -1i32, 63i32, 4i32) == T_STONE
+        assert bs.energy == 100_000i64 - 26i64 * 500i64 // exact FE conservation!
+
+        // 2. Void card clears stone, refuses bedrock and chest, and skips 3x3x3 around Builder.
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 5i32, T_BEDROCK)
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 5i32, T_CHEST)
+        let vcd: ShapeCardData = ShapeCardData.default()
+        vcd.shape = .Box; vcd.solid = true; vcd.dim = pos3(3i32, 3i32, 3i32); vcd.offset = pos3(0i32, 0i32, 5i32)
+        bs.slot_card = t_make_card(ITM_SHAPE_VOID, vcd)
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        t = 0u32
+        while t < 10u32 && bs.has_scan {
+            let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+            t += 1u32
+        }
+        assert marrow.WorldRead.get_block(0i32, -1i32, 63i32, 4i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 5i32) == T_BEDROCK
+        assert marrow.WorldRead.get_block(0i32, 1i32, 64i32, 5i32) == T_CHEST
+
+        // 3. Quarry card voids VOID_STONE -> dirt, and fails closed on diamond_ore pending GAP-BG2-04.
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 10i32, T_STONE)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 10i32, T_ORE)
+        let qcd: ShapeCardData = ShapeCardData.default()
+        qcd.shape = .Box; qcd.solid = true; qcd.dim = pos3(1i32, 2i32, 1i32); qcd.offset = pos3(0i32, 1i32, 10i32)
+        qcd.void_mask = VOID_STONE
+        bs.slot_card = t_make_card(ITM_SHAPE_QUARRY, qcd)
+        bs.wait_mode = true
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 10i32) == T_DIRT
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 10i32) == T_ORE
+        assert bs.last_error.contains("GAP-BG2-04")
+
+        // 4. Pump & Liquid card with PortBus fluid tank below Builder.
+        assert marrow.WorldWrite.port_register(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 4000i64)
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, T_WATER)
+        let pcd: ShapeCardData = ShapeCardData.default()
+        pcd.shape = .Box; pcd.solid = true; pcd.dim = pos3(1i32, 1i32, 1i32); pcd.offset = pos3(5i32, 0i32, 0i32)
+        bs.slot_card = t_make_card(ITM_SHAPE_PUMP_CLEAR, pcd)
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_AIR
+        // Place it back with Liquid card!
+        bs.slot_card = t_make_card(ITM_SHAPE_LIQUID, pcd)
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_WATER
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_space_chamber_move_swap_back_and_shield_scanner_mover" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        srv.cfg.free_energy = true
+        let cat: BlockCatalog = BlockCatalog.new()
+
+        // 1. Space Chamber 8 corners around (20..=22, 64..=66, 20..=22) -> 1x1x1 interior at (21,65,21).
+        let cpos: DimPos = dpos(0i32, 20i32, 64i32, 20i32)
+        marrow.WorldWrite.set_block(0i32, 20i32, 64i32, 20i32, T_SCC)
+        marrow.WorldWrite.set_block(0i32, 22i32, 64i32, 20i32, T_SC)
+        marrow.WorldWrite.set_block(0i32, 20i32, 64i32, 22i32, T_SC)
+        marrow.WorldWrite.set_block(0i32, 22i32, 64i32, 22i32, T_SC)
+        marrow.WorldWrite.set_block(0i32, 20i32, 66i32, 20i32, T_SC)
+        marrow.WorldWrite.set_block(0i32, 22i32, 66i32, 20i32, T_SC)
+        marrow.WorldWrite.set_block(0i32, 20i32, 66i32, 22i32, T_SC)
+        // Missing 8th corner -> fails!
+        let (ok0, _m0) = create_space_chamber(mut srv.world, mut cat, srv.cfg, cpos)
+        assert !ok0
+        marrow.WorldWrite.set_block(0i32, 22i32, 66i32, 22i32, T_SC)
+        let (ok1, _m1) = create_space_chamber(mut srv.world, mut cat, srv.cfg, cpos)
+        assert ok1
+        marrow.WorldWrite.set_block(0i32, 21i32, 65i32, 21i32, T_STONE)
+
+        // Move to Builder at (0,64,0) facing north -> dest (0,64,1), then Swap with cobble, then Back!
+        let bpos: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, T_BUILDER)
+        let scd: ShapeCardData = ShapeCardData.default()
+        scd.channel = 0i32
+        let bs: BuilderState = BuilderState.new()
+        bs.rs_mode = .Ignored; bs.mode = .Move
+        bs.slot_card = t_make_card(ITM_SPACE_CHAMBER_CARD, scd)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 21i32, 65i32, 21i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 1i32) == T_STONE
+
+        marrow.WorldWrite.set_block(0i32, 21i32, 65i32, 21i32, T_COBBLE)
+        bs.mode = .Swap
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 21i32, 65i32, 21i32) == T_STONE
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 1i32) == T_COBBLE
+
+        // 2. Shield compose (only matching blue templates, ignores red!), disjoint add, decompose!
+        let spos: DimPos = dpos(0i32, -20i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, -19i32, 64i32, 0i32, T_TMPL_BLUE)
+        marrow.WorldWrite.set_block(0i32, -18i32, 64i32, 0i32, T_TMPL_BLUE)
+        marrow.WorldWrite.set_block(0i32, -18i32, 65i32, 0i32, T_TMPL_RED)
+        let sh: ShieldState = ShieldState.new(1u8)
+        assert shield_compose(srv.cfg, srv.world.scans, mut cat, mut srv.world.shield_owner, spos, mut sh, false)
+        assert sh.blocks.len() == 2u64 && sh.active
+        assert marrow.WorldRead.get_block(0i32, -18i32, 65i32, 0i32) == T_TMPL_RED
+        // Disjoint add too far fails; nearby succeeds.
+        marrow.WorldWrite.set_block(0i32, -10i32, 64i32, 0i32, T_TMPL_BLUE)
+        let (dok, _) = shield_add_disjoint(srv.cfg, mut cat, mut srv.world.shield_owner, spos, mut sh, dpos(0i32, -10i32, 64i32, 0i32))
+        assert dok && sh.blocks.len() == 3u64
+        let (dfar, _) = shield_add_disjoint(srv.cfg, mut cat, mut srv.world.shield_owner, spos, mut sh, dpos(0i32, 200i32, 64i32, 0i32))
+        assert !dfar
+        // Decompose restores all 3 blue template blocks.
+        shield_decompose(mut cat, mut srv.world.shield_owner, spos, mut sh)
+        assert !sh.composed && marrow.WorldRead.get_block(0i32, -19i32, 64i32, 0i32) == T_TMPL_BLUE
+        assert marrow.WorldRead.get_block(0i32, -10i32, 64i32, 0i32) == T_TMPL_BLUE
+
+        // 3. Scanner -> RLE ScanData -> output card.
+        let sc: ScannerState = ScannerState.new()
+        sc.data_dim = pos3(1i32, 1i32, 1i32); sc.data_offset = pos3(0i32, 1i32, 0i32)
+        sc.slot_out = t_make_card(ITM_SHAPE_DEF, ShapeCardData.default())
+        marrow.WorldWrite.set_block(0i32, 40i32, 65i32, 0i32, T_STONE)
+        assert scanner_start(srv.cfg, mut srv.world.next_scan_id, mut sc)
+        let _ = tick_scanner(srv.cfg, mut srv.world.scans, mut cat, dpos(0i32, 40i32, 64i32, 0i32), mut sc)
+        assert !sc.scanning && sc.scan_id == 1i32
+        assert read_shape_card_saved(sc.slot_out).shape == .Scan
+
+        // 4. VehicleBuilder + MoverController 3-node L-shaped BFS + 2-hop dispatch!
+        let vb: VehicleBuilderState = VehicleBuilderState.new()
+        vb.slot_space = t_make_card(ITM_SPACE_CHAMBER_CARD, scd)
+        vb.slot_vehicle = SavedStack { item_hash: rftb_hash(ITM_VEHICLE_CARD), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+        vb.vehicle_name = "Lift1"
+        assert vehicle_builder_create(srv.world.chambers, mut cat, mut vb)
+        let m1: MoverState = MoverState.new(); m1.name = "A"; m1.slot_card = vb.slot_vehicle.clone_stack()
+        let m2: MoverState = MoverState.new(); m2.name = "B"
+        let m3: MoverState = MoverState.new(); m3.name = "C"
+        srv.world.movers.insert(dpos(0i32, 60i32, 64i32, 0i32), move m1)
+        srv.world.movers.insert(dpos(0i32, 65i32, 64i32, 0i32), move m2)
+        srv.world.movers.insert(dpos(0i32, 65i32, 64i32, 5i32), move m3)
+        let mc_pos: DimPos = dpos(0i32, 59i32, 64i32, 0i32)
+        srv.world.mover_ctrls.insert(mc_pos, MoverCtrlState.new())
+        assert mover_ctrl_scan(mut srv.world, mc_pos) == 3u32
+        let (mok, _) = mover_dispatch(srv.cfg, mut srv.world, mut cat, mc_pos, "Lift1", pos3(65i32, 64i32, 5i32), 10u64)
+        assert mok
+        let _ = tick_movers(mut srv, mut cat, 35u64) // finishes hop 1 (A -> B)
+        let _ = tick_movers(mut srv, mut cat, 60u64) // finishes hop 2 (B -> C)
+        let arrived_ok: bool = match srv.world.movers.get_view(dpos(0i32, 65i32, 64i32, 5i32)) {
+            .Some(mc3) => !mc3.slot_card.is_empty() && !mc3.moving,
+            .None => false,
+        }
+        assert arrived_ok
+        assert marrow.WorldRead.get_block(0i32, 65i32, 65i32, 5i32) == T_INV_MOV
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_net_c2s_security_and_rate_limit" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 100.0f64, y: 64.0f64, z: 100.0f64 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        let cat: BlockCatalog = BlockCatalog.new()
+        let bpos: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        srv.world.builders.insert(bpos, BuilderState.new())
+
+        // Malformed / empty packets never trap.
+        let empty: [u8; 0] = []
+        handle_c2s_packet(mut srv, mut cat, 1u32, empty, 1u64)
+        handle_c2s_packet(mut srv, mut cat, 1u32, [255u8, 1u8, 2u8], 1u64)
+        handle_c2s_packet(mut srv, mut cat, 1u32, [C2S_BUILDER_SET], 1u64)
+
+        // Out-of-reach player 1 with a session gets rejected AND carried cursor refunded!
+        srv.sessions.insert(1u32, OpenSession {
+            screen_id: SCREEN_BUILDER, pos: bpos, item_slot: 0u16, from_builder: false,
+            cursor: SavedStack { item_hash: id_hash("minecraft:stone"), count: 7u32, meta_id: 0u32, mcp1: Vec.new<u8>() },
+        })
+        handle_c2s_packet(mut srv, mut cat, 1u32, [C2S_BUILDER_SET, 0u8, 2u8], 2u64)
+        assert !srv.sessions.contains(1u32)
+        let mode_ok: bool = match srv.world.builders.get_view(bpos) {
+            .Some(bs) => bs.mode == .Copy,
+            .None => false,
+        }
+        assert mode_ok // unchanged!
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 7i64 // cursor refunded!
+
+        // Non-op in multiplayer (2 players) cannot toggle free_energy via C2S_CONFIG_SYNC.
+        let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        cb.push_byte(C2S_CONFIG_SYNC); w_bool(mut cb, true)
+        let k: u32 = 0u32
+        while k < 10u32 { w_i32(mut cb, 0i32); k += 1u32 }
+        handle_c2s_packet(mut srv, mut cat, 2u32, cb.view_of(), 3u64)
+        assert !srv.cfg.free_energy
+
+        // Rate limiter caps at 120 per 20-tick window.
+        let rb: RateBucket = RateBucket { window_tick: 0u64, count: 0u32 }
+        let n: u32 = 0u32
+        while n < 120u32 { assert rate_allow(mut rb, 5u64); n += 1u32 }
+        assert !rate_allow(mut rb, 5u64)
+        assert rate_allow(mut rb, 25u64)
+    }
+    marrow.sim_close(move sim)
+}

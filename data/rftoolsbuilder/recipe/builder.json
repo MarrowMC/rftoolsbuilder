@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "minecraft:bricks",
+    "F": "#rftoolsbuilder:machine_frames",
+    "o": "#c:ender_pearls",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    "BoB",
+    "rFr",
+    "BrB"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:builder"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:rail",
+    "F": "#rftoolsbuilder:machine_frames",
+    "T": "minecraft:redstone_torch",
+    "i": "#c:ingots/iron"
+  },
+  "pattern": [
+    "iTi",
+    "CFC",
+    "iTi"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:mover"
+  }
+}

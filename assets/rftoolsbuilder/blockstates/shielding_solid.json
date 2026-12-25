@@ -1,0 +1,40 @@
+{
+  "variants": {
+    "render=invisible": {
+      "model": "rftoolsbuilder:block/shielding_invisible"
+    },
+    "render=shield,tex=shield,tile=0": {
+      "model": "rftoolsbuilder:block/shielding_shield_0"
+    },
+    "render=shield,tex=shield,tile=1": {
+      "model": "rftoolsbuilder:block/shielding_shield_1"
+    },
+    "render=shield,tex=shield,tile=2": {
+      "model": "rftoolsbuilder:block/shielding_shield_2"
+    },
+    "render=shield,tex=shield,tile=3": {
+      "model": "rftoolsbuilder:block/shielding_shield_3"
+    },
+    "render=shield,tex=stripes,tile=0": {
+      "model": "rftoolsbuilder:block/shielding_stripes_0"
+    },
+    "render=shield,tex=stripes,tile=1": {
+      "model": "rftoolsbuilder:block/shielding_stripes_1"
+    },
+    "render=shield,tex=stripes,tile=2": {
+      "model": "rftoolsbuilder:block/shielding_stripes_2"
+    },
+    "render=shield,tex=stripes,tile=3": {
+      "model": "rftoolsbuilder:block/shielding_stripes_3"
+    },
+    "render=mimic": {
+      "model": "rftoolsbuilder:block/shielding_full"
+    },
+    "render=transp": {
+      "model": "rftoolsbuilder:block/shielding_transp"
+    },
+    "render=solid": {
+      "model": "rftoolsbuilder:block/shielding_full"
+    }
+  }
+}

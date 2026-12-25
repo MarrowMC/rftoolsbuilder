@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "F": "#rftoolsbuilder:machine_frames",
+    "O": "minecraft:obsidian",
+    "T": "minecraft:redstone_torch",
+    "g": "#c:ingots/gold",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    "gTg",
+    "rFr",
+    "OOO"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:shield_block1"
+  }
+}

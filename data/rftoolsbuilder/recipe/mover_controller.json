@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:activator_rail",
+    "F": "#rftoolsbuilder:machine_frames",
+    "T": "minecraft:redstone_torch",
+    "i": "#c:ingots/iron",
+    "o": "#c:ender_pearls"
+  },
+  "pattern": [
+    "iTo",
+    "CFC",
+    "oTi"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:mover_controller"
+  }
+}

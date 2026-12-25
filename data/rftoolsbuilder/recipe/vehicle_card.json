@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:minecart",
+    "p": "minecraft:paper",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    " C ",
+    "rpr",
+    " r "
+  ],
+  "result": {
+    "id": "rftoolsbuilder:vehicle_card"
+  }
+}

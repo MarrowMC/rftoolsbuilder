@@ -1,0 +1,10 @@
+{
+  "replace": false,
+  "values": [
+    "rftoolsbuilder:smartwrench",
+    {
+      "id": "rftoolsbase:smartwrench",
+      "required": false
+    }
+  ]
+}

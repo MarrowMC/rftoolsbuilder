@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "minecraft:bricks",
+    "i": "#c:ingots/iron",
+    "r": "minecraft:redstone"
+  },
+  "pattern": [
+    " B ",
+    "rir",
+    " B "
+  ],
+  "result": {
+    "id": "rftoolsbuilder:space_chamber_card"
+  }
+}

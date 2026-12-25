@@ -1,0 +1,9 @@
+{
+  "replace": false,
+  "values": [
+    "rftoolsbuilder:shielding_solid",
+    "rftoolsbuilder:shielding_translucent",
+    "rftoolsbuilder:shielding_cutout",
+    "rftoolsbuilder:invisible_mover"
+  ]
+}

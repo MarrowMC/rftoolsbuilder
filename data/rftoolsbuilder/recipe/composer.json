@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "F": "#rftoolsbuilder:machine_frames",
+    "P": "minecraft:paper",
+    "Q": "minecraft:brick"
+  },
+  "pattern": [
+    "PQP",
+    "QFQ",
+    "PQP"
+  ],
+  "result": {
+    "id": "rftoolsbuilder:composer"
+  }
+}
