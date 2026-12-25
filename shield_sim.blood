@@ -3,13 +3,10 @@ namespace rftoolsbuilder
 // Server-side simulation for Shield Projector Tiers 1..4 (`shield_block1..4`),
 // template-block BFS composition, disjoint Smart Wrench section linking,
 // Shape Card shields, `shielding_{solid,translucent,cutout}` placement,
-// camouflage mimic state tracking (`Gpu.set_block_mimic`), ordered entity
-// filters, and contact damage (`BEV_ENTITY_INSIDE`).
-//
-// Core gaps tracked honestly:
-// - GAP-RFTB-01: per-entity selective `getCollisionShape` (`EntityCollisionContext`)
-// - GAP-RFTB-02: arbitrary 24-bit RGB `shieldColor` tint, `skipRendering`, `getLightDampening`
-// - GAP-RFTB-03: offline player-attributed damage + synthetic Looting III weapon
+// camouflage mimic state tracking (`Gpu.set_block_mimic` + `IMITATE_*`),
+// 24-bit RGB `shieldColor` tint (`Gpu.set_block_tint_batch`), per-entity selective
+// collision (`set_collision_policy` / `set_block_collision_policy`), and contact
+// damage (`BEV_ENTITY_INSIDE` + `apply_damage_ex` with `DMG_EX_AS_PLAYER` and Looting).
 
 /// Calculates FE/t upkeep for an active Shield Projector (zero heap allocations).
 @budget(max_heap_allocs: 0)
@@ -103,7 +100,117 @@ pub fn shield_refresh_mimic(mut cat: BlockCatalog, mut s: ShieldState) needs { m
     }
 }
 
-/// Places or clears active `shielding_*` blocks in-world for `s` and updates `shield_owner`.
+/// Deterministic non-zero `set_collision_policy` ID for a Shield Projector at `pos`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn shield_policy_id(pos: DimPos) -> u32 {
+    let hx: u32 = i32_bits(pos.x)
+    let hy: u32 = i32_bits(pos.y)
+    let hz: u32 = i32_bits(pos.z)
+    let hd: u32 = i32_bits(pos.dim)
+    let h: u32 = 0x5253_0001u32 ^ (hx * 73856093u32) ^ (hy * 19349663u32) ^ (hz * 83492791u32) ^ (hd * 2654435761u32)
+    if h == 0u32 { 1u32 } else { h }
+}
+
+/// Removes the host collision policy (and all bound shield block entries) for `pos`.
+pub fn shield_clear_policy(pos: DimPos) needs { marrow.WorldWrite } {
+    let empty: [marrow.CollisionRule; 0] = []
+    let _ = marrow.WorldWrite.set_collision_policy(shield_policy_id(pos), 0u32, empty)
+}
+
+/// Uploads `s.filters` as an ordered pure-Java selective collision policy for `pos`.
+/// When `s` has no filters, registers an explicit `ALL -> pass` rule (since an empty rule list deletes the policy).
+pub fn shield_sync_policy(pos: DimPos, s: ShieldState) needs { marrow.WorldWrite } {
+    if !s.active || s.blocks.is_empty() {
+        shield_clear_policy(pos)
+        return
+    }
+    let lim: u64 = if s.filters.len() > marrow.COLL_POLICY_MAX_RULES { marrow.COLL_POLICY_MAX_RULES } else { s.filters.len() }
+    let rules: Vec<marrow.CollisionRule> = Vec.with_capacity<marrow.CollisionRule>(if lim == 0u64 { 1u64 } else { lim })
+    let has_dmg: bool = false
+    let i: u64 = 0u64
+    while i < lim {
+        let act: u8 = s.filters[i].action & SHIELD_ACT_MASK
+        let solid: bool = (act & SHIELD_ACT_SOLID) != 0u8
+        if (act & SHIELD_ACT_DAMAGE) != 0u8 { has_dmg = true }
+        let r: marrow.CollisionRule = match s.filters[i].kind {
+            .All => marrow.collision_rule(marrow.COLL_MATCH_ALL, solid),
+            .Hostile => marrow.collision_rule(marrow.COLL_MATCH_HOSTILE, solid),
+            .Passive => marrow.collision_rule(marrow.COLL_MATCH_PASSIVE, solid),
+            .Player => if s.filters[i].player_name.is_empty() {
+                marrow.collision_rule(marrow.COLL_MATCH_PLAYER, solid)
+            } else {
+                marrow.collision_rule_keyed(marrow.COLL_MATCH_PLAYER_NAME_HASH, solid, 0u64, id_hash(s.filters[i].player_name))
+            },
+            .Item => marrow.collision_rule(marrow.COLL_MATCH_NON_LIVING, solid),
+        }
+        rules.push(r)
+        i += 1u64
+    }
+    if rules.is_empty() {
+        rules.push(marrow.collision_rule(marrow.COLL_MATCH_ALL, false))
+    }
+    // Default is pass (0); enable 0.002-inset contact box when any rule deals damage so blocked mobs fire BEV_ENTITY_INSIDE.
+    let flags: u32 = if has_dmg { marrow.COLL_POLICY_INSET_CONTACT } else { 0u32 }
+    let _ = marrow.WorldWrite.set_collision_policy(shield_policy_id(pos), flags, rules.view_of())
+}
+
+priv fn shield_apply_imitate_at(wp: DimPos, eff_rm: ShieldRenderMode, mimic_sid: u32) needs { marrow.WorldWrite } {
+    if eff_rm == .Mimic && mimic_sid != 0u32 {
+        let _ = marrow.WorldWrite.set_block_imitate(
+            wp.dim, wp.x, wp.y, wp.z, mimic_sid, 0.0f32,
+            marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE,
+        )
+    } else if eff_rm == .Invisible {
+        let _ = marrow.WorldWrite.set_block_imitate(
+            wp.dim, wp.x, wp.y, wp.z, 0u32, 0.0f32, marrow.IMITATE_EMPTY_OUTLINE,
+        )
+    } else {
+        let _ = marrow.WorldWrite.set_block_imitate(wp.dim, wp.x, wp.y, wp.z, 0u32, 0.0f32, 0u32)
+    }
+}
+
+priv fn shield_flush_policy_coords(dim: i32, pid: u32, mut coords: Vec<i32>) needs { marrow.WorldWrite } {
+    if !coords.is_empty() {
+        let _ = marrow.WorldWrite.set_block_collision_policy(dim, pid, coords.view_of())
+        coords.clear()
+    }
+}
+
+/// Re-binds collision policy and `IMITATE_*` entries for an active shield after `on_world_load` without churning blocks.
+pub fn shield_rebind_host_state(
+    cfg: RftbConfig,
+    mut cat: BlockCatalog,
+    pos: DimPos,
+    mut s: ShieldState,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    shield_refresh_mimic(mut cat, mut s)
+    if !s.composed || !s.active || s.blocks.is_empty() { return }
+    let rm: ShieldRenderMode = if s.render_mode == .Invisible && !cfg.allow_invisible_shield { .Shield } else { s.render_mode }
+    let eff_rm: ShieldRenderMode = if rm == .Mimic && s.mimic_state_id == 0u32 { .Shield } else { rm }
+    let pid: u32 = shield_policy_id(pos)
+    shield_sync_policy(pos, s)
+    let max_i32: u64 = marrow.COLL_POLICY_BATCH_MAX * 3u64
+    let coords: Vec<i32> = Vec.with_capacity<i32>(if s.blocks.len() * 3u64 < max_i32 { s.blocks.len() * 3u64 } else { max_i32 })
+    let i: u64 = 0u64
+    while i < s.blocks.len() {
+        let rb: RelShieldBlock = s.blocks[i]
+        i += 1u64
+        let wp: DimPos = pos.offset(rb.dx.to_i32(), rb.dy.to_i32(), rb.dz.to_i32())
+        if !in_world_bounds(wp.dim, wp.x, wp.y, wp.z) { continue }
+        coords.push(wp.x); coords.push(wp.y); coords.push(wp.z)
+        if coords.len() >= max_i32 {
+            shield_flush_policy_coords(pos.dim, pid, mut coords)
+        }
+        if eff_rm == .Mimic || eff_rm == .Invisible {
+            shield_apply_imitate_at(wp, eff_rm, s.mimic_state_id)
+        }
+    }
+    shield_flush_policy_coords(pos.dim, pid, mut coords)
+}
+
+/// Places or clears active `shielding_*` blocks in-world for `s` and updates `shield_owner`,
+/// selective collision policy bindings, and `IMITATE_*` shapes.
 pub fn shield_apply_world(
     cfg: RftbConfig,
     mut cat: BlockCatalog,
@@ -118,6 +225,12 @@ pub fn shield_apply_world(
     }
     shield_refresh_mimic(mut cat, mut s)
     let eff_rm: ShieldRenderMode = if rm == .Mimic && s.mimic_state_id == 0u32 { .Shield } else { rm }
+    let pid: u32 = shield_policy_id(pos)
+    let max_i32: u64 = marrow.COLL_POLICY_BATCH_MAX * 3u64
+    let coords: Vec<i32> = Vec.new<i32>()
+    if s.active && !s.blocks.is_empty() {
+        shield_sync_policy(pos, s)
+    }
 
     let i: u64 = 0u64
     while i < s.blocks.len() {
@@ -136,16 +249,29 @@ pub fn shield_apply_world(
                 let tile: u8 = (((wp.z & 1i32) * 2i32 + (wp.x & 1i32)) & 3i32).to_u8()
                 let sid: u32 = shielding_state_id(mut cat, eff_rm, s.texture, tile, s.block_light)
                 if sid != 0u32 {
-                    marrow.WorldWrite.set_block(wp.dim, wp.x, wp.y, wp.z, sid)
+                    if cur != sid {
+                        let _ = marrow.WorldWrite.set_block_flags(wp.dim, wp.x, wp.y, wp.z, sid, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+                    }
                     owner_map.insert(wp, pos)
+                    shield_apply_imitate_at(wp, eff_rm, s.mimic_state_id)
+                    coords.push(wp.x); coords.push(wp.y); coords.push(wp.z)
+                    if coords.len() >= max_i32 {
+                        shield_flush_policy_coords(pos.dim, pid, mut coords)
+                    }
                 }
             }
         } else {
+            let _ = marrow.WorldWrite.set_block_imitate(wp.dim, wp.x, wp.y, wp.z, 0u32, 0.0f32, 0u32)
             if is_shielding_hash(cur_bh) {
-                marrow.WorldWrite.set_block(wp.dim, wp.x, wp.y, wp.z, 0u32)
+                let _ = marrow.WorldWrite.set_block_flags(wp.dim, wp.x, wp.y, wp.z, 0u32, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
             }
             let _ = owner_map.remove(wp)
         }
+    }
+    if s.active && !s.blocks.is_empty() {
+        shield_flush_policy_coords(pos.dim, pid, mut coords)
+    } else {
+        shield_clear_policy(pos)
     }
     s.visual_rev += 1u32
 }
@@ -294,7 +420,7 @@ pub fn shield_compose(
         let i: u64 = 0u64
         while i < s.blocks.len() {
             let rb: RelShieldBlock = s.blocks[i]
-            marrow.WorldWrite.set_block(pos.dim, pos.x + rb.dx.to_i32(), pos.y + rb.dy.to_i32(), pos.z + rb.dz.to_i32(), 0u32)
+            let _ = marrow.WorldWrite.set_block_flags(pos.dim, pos.x + rb.dx.to_i32(), pos.y + rb.dy.to_i32(), pos.z + rb.dz.to_i32(), 0u32, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
             i += 1u64
         }
     }
@@ -349,7 +475,7 @@ pub fn shield_add_disjoint(
     let j: u64 = before
     while j < s.blocks.len() {
         let rb: RelShieldBlock = s.blocks[j]
-        marrow.WorldWrite.set_block(pos.dim, pos.x + rb.dx.to_i32(), pos.y + rb.dy.to_i32(), pos.z + rb.dz.to_i32(), 0u32)
+        let _ = marrow.WorldWrite.set_block_flags(pos.dim, pos.x + rb.dx.to_i32(), pos.y + rb.dy.to_i32(), pos.z + rb.dz.to_i32(), 0u32, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
         j += 1u64
     }
     s.composed = true
@@ -372,12 +498,13 @@ pub fn shield_decompose(
         i += 1u64
         let wp: DimPos = pos.offset(rb.dx.to_i32(), rb.dy.to_i32(), rb.dz.to_i32())
         let _ = owner_map.remove(wp)
+        let _ = marrow.WorldWrite.set_block_imitate(wp.dim, wp.x, wp.y, wp.z, 0u32, 0.0f32, 0u32)
         if !in_world_bounds(wp.dim, wp.x, wp.y, wp.z) { continue }
         let cur: u32 = marrow.WorldRead.get_block(wp.dim, wp.x, wp.y, wp.z)
         let cur_bh: u64 = cat_base_hash(mut cat, cur)
         if is_shielding_hash(cur_bh) || is_air_state(cur) {
             let restore: u32 = if rb.template_color <= 3u8 { template_state_id(mut cat, rb.template_color) } else { 0u32 }
-            marrow.WorldWrite.set_block(wp.dim, wp.x, wp.y, wp.z, restore)
+            let _ = marrow.WorldWrite.set_block_flags(wp.dim, wp.x, wp.y, wp.z, restore, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
         } else if rb.template_color <= 3u8 {
             // Space was occupied while inactive: drop the template block so nothing is voided!
             let tpath: str = match rb.template_color {
@@ -387,9 +514,10 @@ pub fn shield_decompose(
                 _ => BLK_TEMPLATE_YELLOW,
             }
             let ds: SavedStack = SavedStack { item_hash: rftb_hash(tpath), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
-            drop_saved_stack(wp, mut ds)
+            let _ = drop_saved_stack(wp, mut ds)
         }
     }
+    shield_clear_policy(pos)
     s.blocks.clear()
     s.composed = false
     s.active = false
@@ -458,11 +586,6 @@ pub fn shield_on_entity_inside(
     }
     let act: u8 = shield_eval_filters(s.filters.view_of(), kind, pname)
 
-    // Non-living entities allowed to pass drop cleanly below the shield block (matches upstream).
-    if !is_living && (act & SHIELD_ACT_SOLID) == 0u8 {
-        let _ = marrow.WorldWrite.entity_set_pose(eid, ei.pos.x, ei.pos.y - 1.0f64, ei.pos.z, ei.yaw, ei.pitch)
-    }
-
     if (act & SHIELD_ACT_DAMAGE) == 0u8 || (tick % 10u64) != 0u64 { return false }
 
     let (_mb, _mr, _rt, dmg_f, cost_f) = shield_tier_stats(cfg, s.tier)
@@ -470,18 +593,39 @@ pub fn shield_on_entity_inside(
     let base_rf: i64 = if s.damage_mode == .Player { cfg.shield_rf_damage_player.to_i64() } else { cfg.shield_rf_damage.to_i64() }
     let rf: i64 = effective_rf(cfg, (base_rf.to_f64() * cost_f * (4.0f64 - inf) / 4.0f64).to_i64())
     if s.energy < rf { return false }
-    s.energy -= rf
 
     let dmg: f32 = (cfg.shield_damage * dmg_f * (1.0f64 + inf / 2.0f64)).to_f32()
     if s.damage_mode == .Player {
-        // Online owner attribution works today; offline fake-player + synthetic Looting III awaits GAP-RFTB-03
-        // (do NOT consume dimensional shards until GAP-RFTB-03 actually applies the Looting bonus!).
-        let oid: u32 = find_online_player_by_name(s.owner_name)
-        let attacker: ai.EntityId = if oid != 0u32 { ai.EntityId { bits: oid.to_u64() } } else { ai.EntityId.null() }
-        let dt: u64 = if oid != 0u32 { id_hash("minecraft:player_attack") } else { id_hash("minecraft:generic") }
-        let _ = marrow.WorldWrite.apply_damage(eid, dt, dmg, attacker)
-    } else {
-        let _ = marrow.WorldWrite.apply_damage(eid, id_hash("minecraft:generic"), dmg, ai.EntityId.null())
+        let need_shards: u32 = if cfg.shards_per_looting_kill <= 0i32 { 0u32 } else { cfg.shards_per_looting_kill.to_u32() }
+        let use_loot: bool = !s.slot_shard.is_empty()
+            && s.slot_shard.count >= need_shards
+            && cfg.looting_kill_bonus > 0i32
+        let loot_lvl: u8 = if use_loot {
+            clamp_i32(cfg.looting_kill_bonus, 0i32, marrow.DMG_EX_MAX_LOOTING.to_i32()).to_u8()
+        } else {
+            0u8
+        }
+        // Always use the host's synthetic player (`attacker = null` + `DMG_EX_AS_PLAYER`),
+        // matching upstream `fakePlayer.get()` for both online and offline owners (XP + player-kill loot + Looting sword).
+        let hurt: bool = marrow.WorldWrite.apply_damage_ex(
+            eid, id_hash("minecraft:player_attack"), dmg,
+            ai.EntityId.null(), marrow.DMG_EX_AS_PLAYER, loot_lvl,
+        )
+        if !hurt { return false }
+        s.energy -= rf
+        if use_loot && need_shards > 0u32 {
+            if s.slot_shard.count > need_shards {
+                s.slot_shard.count -= need_shards
+            } else {
+                s.slot_shard = SavedStack.empty()
+            }
+        }
+        return true
     }
+    let hurt: bool = marrow.WorldWrite.apply_damage_ex(
+        eid, id_hash("minecraft:generic"), dmg, ai.EntityId.null(), 0u32, 0u8,
+    )
+    if !hurt { return false }
+    s.energy -= rf
     true
 }

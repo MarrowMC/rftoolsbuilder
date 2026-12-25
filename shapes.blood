@@ -806,8 +806,43 @@ pub fn id_namespace(full: str) -> str {
     "minecraft"
 }
 
-/// Rotates common `facing=` / `horizfacing=` / `axis=` properties inside a canonical `BlockState` string.
-/// Full modded `BlockStateBase.rotate(Rotation)` parity awaits `GAP-BG2-04` (`WorldRead.block_state_transform`).
+/// Maps a `RotateMode` to Marrow's `BLOCK_ROT_*` constant for `WorldRead.block_state_transform`.
+@budget(max_heap_allocs: 0)
+pub fn rotate_mode_to_sdk(rot: RotateMode) -> u8 {
+    match rot {
+        .Rot0 => marrow.BLOCK_ROT_NONE,
+        .Rot90 => marrow.BLOCK_ROT_CW_90,
+        .Rot180 => marrow.BLOCK_ROT_CW_180,
+        .Rot270 => marrow.BLOCK_ROT_CCW_90,
+    }
+}
+
+/// Rotates `horizfacing=` in a canonical `BlockState` string (for custom `mover_control*` / `mover_status` states).
+pub fn rotate_horizfacing_name(name: str, rot: RotateMode) -> str {
+    if rot == .Rot0 || !name.contains("horizfacing=") { return name.clone() }
+    let steps: u32 = match rot {
+        .Rot90 => 1u32,
+        .Rot180 => 2u32,
+        .Rot270 => 3u32,
+        .Rot0 => 0u32,
+    }
+    let s: str = name.clone()
+    let k: u32 = 0u32
+    while k < steps {
+        s = s.replace("horizfacing=north", "horizfacing=__E__")
+        s = s.replace("horizfacing=east", "horizfacing=__S__")
+        s = s.replace("horizfacing=south", "horizfacing=__W__")
+        s = s.replace("horizfacing=west", "horizfacing=north")
+        s = s.replace("horizfacing=__E__", "horizfacing=east")
+        s = s.replace("horizfacing=__S__", "horizfacing=south")
+        s = s.replace("horizfacing=__W__", "horizfacing=west")
+        k += 1u32
+    }
+    s
+}
+
+/// Pure string helper rotating `facing=` / `horizfacing=` / `axis=` properties (used in offline tests;
+/// live server rotation uses `rotate_state_id_live` backed by `WorldRead.block_state_transform`).
 pub fn rotate_state_name_basic(name: str, rot: RotateMode) -> str {
     if rot == .Rot0 { return name.clone() }
     let steps: u32 = match rot {

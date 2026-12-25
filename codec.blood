@@ -11,6 +11,73 @@ pub fn world_save_key() -> u64 {
     id_hash("rftoolsbuilder:world_data_v1")
 }
 
+/// Pending-drops save blob key (`rftoolsbuilder:pending_drops_v1`).
+@budget(max_heap_allocs: 0)
+pub fn pending_drops_save_key() -> u64 {
+    id_hash("rftoolsbuilder:pending_drops_v1")
+}
+
+/// Magic word `"RFPD"` (little-endian) for the pending-drops save blob.
+priv const MAGIC_PENDING_DROPS: u32 = 0x4450_4652u32
+/// Current pending-drops save blob format version.
+priv const VER_PENDING_DROPS: u32 = 1u32
+/// Maximum deferred item drops retained in `ServerState.pending_drops`.
+pub const MAX_PENDING_DROPS: u64 = 1024u64
+/// Maximum accepted pending-drops save blob size (`4 MiB`).
+pub const MAX_PENDING_DROPS_BYTES: u64 = 4_194_304u64
+
+/// Encodes deferred item drops into a checksummed `RFPD` v1 save blob.
+pub fn encode_pending_drops(drops: [PendingDrop]) -> Vec<u8> {
+    let n: u64 = if drops.len() > MAX_PENDING_DROPS { MAX_PENDING_DROPS } else { drops.len() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64 + n * 32u64)
+    b.push_u32_le(MAGIC_PENDING_DROPS)
+    b.push_u32_le(VER_PENDING_DROPS)
+    let cnt: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if !drops[i].stack.is_empty() { cnt += 1u32 }
+        i += 1u64
+    }
+    b.push_u32_le(cnt)
+    i = 0u64
+    while i < n {
+        if !drops[i].stack.is_empty() {
+            w_dpos(mut b, drops[i].pos)
+            w_stack(mut b, drops[i].stack)
+        }
+        i += 1u64
+    }
+    let csum: u64 = std.hash.xxh64(b.view_of(), 0x5246_5044u64)
+    b.push_u64_le(csum)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and validates a checksummed `RFPD` v1 pending-drops blob. Returns `.None` on any corruption.
+pub fn decode_pending_drops(raw: [u8]) -> Option<Vec<PendingDrop>> {
+    if raw.len() < 20u64 || raw.len() > MAX_PENDING_DROPS_BYTES { return .None }
+    let body_len: u64 = raw.len() - 8u64
+    let body: [u8] = raw[0u64..body_len]
+    let want_sum: u64 = wire.get_u64_le(raw, body_len)
+    if std.hash.xxh64(body, 0x5246_5044u64) != want_sum { return .None }
+    let c: Cur = Cur.new()
+    if r_u32(body, mut c) != MAGIC_PENDING_DROPS || r_u32(body, mut c) != VER_PENDING_DROPS { return .None }
+    let n: u64 = r_u32(body, mut c).to_u64()
+    if c.bad || n > MAX_PENDING_DROPS { return .None }
+    let out: Vec<PendingDrop> = Vec.with_capacity<PendingDrop>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let pos: DimPos = r_dpos(body, mut c)
+        let st: SavedStack = r_stack(body, mut c)
+        if c.bad { return .None }
+        if !st.is_empty() {
+            out.push(PendingDrop { pos, stack: move st })
+        }
+        i += 1u64
+    }
+    if c.bad || c.off != body_len { return .None }
+    .Some(move out)
+}
+
 /// Client-to-server network channel hash.
 @budget(max_heap_allocs: 0)
 pub fn net_ch_c2s() -> u64 {
@@ -40,7 +107,7 @@ pub const MAX_SHIELD_FILTERS: u64 = 32u64
 /// Maximum composed shield blocks per projector.
 pub const MAX_SHIELD_BLOCKS: u64 = 65_536u64
 /// Maximum preview voxels shipped in a single GUI/Projector packet.
-pub const MAX_PKT_VOXELS: u64 = 512u64
+pub const MAX_PKT_VOXELS: u64 = 2048u64
 
 /// `RFTW` world save magic (`"RFTW"` LE).
 priv const MAGIC_WORLD: u32 = 0x5754_4652u32

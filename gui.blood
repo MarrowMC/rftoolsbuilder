@@ -7,7 +7,7 @@ namespace rftoolsbuilder
 // Vehicle Builder, Filter Module, Vehicle Module, Config) plus item tooltips.
 //
 // Interactive 2D-projected voxel preview wells are used for Shape Card, Scanner,
-// Composer, and Projector pending Pillar L `GAP-BG2-03` (`Ui.block_scene`).
+// Composer, and Projector via retained `Gpu.block_scene_upsert` + `Ui.block_scene`.
 
 priv const COL_BACKDROP: u32 = 0x0C0C_0EB8u32
 priv const COL_WHITE: u32 = 0xF2F2_EFFFu32
@@ -263,18 +263,20 @@ priv fn draw_toggle_btn(th: kit_vanilla.VanillaTheme, id: str, label: str, on: b
     clicked
 }
 
-/// Draws an interactive drag-to-orbit, scroll-to-zoom 3D voxel preview inside a recessed well.
-/// (Full textured `BlockStateModel` depth-buffered preview awaits `GAP-BG2-03` `Ui.block_scene`.)
+/// Draws an interactive drag-to-orbit, scroll-to-zoom, depth-buffered 3D textured `BlockStateModel`
+/// preview inside a recessed well using retained `SCENE_ID_GUI_PREVIEW` and `Ui.block_scene`.
 priv fn draw_voxel_preview(
     th: kit_vanilla.VanillaTheme,
     mut cs: ClientState,
+    mut cat: BlockCatalog,
     id: str,
     r: marrow.Rect,
     mx: f32,
     my: f32,
     btns: u32,
     scroll: f32,
-) needs { marrow.Ui } {
+    grayscale: bool,
+) needs { marrow.Ui, marrow.Gpu, marrow.WorldRead } {
     let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "${id}.w", r)
     fill_rect(inner, COL_WELL_BG)
     let lmb: bool = (btns & 1u32) != 0u32
@@ -293,80 +295,36 @@ priv fn draw_voxel_preview(
         if cs.prev_zoom > 3.0f32 { cs.prev_zoom = 3.0f32 }
     }
 
-    marrow.Ui.push_clip(inner)
-    if cs.gui_voxels.is_empty() {
+    let ready: bool = sync_gui_preview_scene(mut cs, mut cat)
+    let scene_r: marrow.Rect = marrow.rect(
+        kit_vanilla.snap_px(inner.x + 1.0f32),
+        kit_vanilla.snap_px(inner.y + 1.0f32),
+        kit_vanilla.snap_px(inner.w - 2.0f32),
+        kit_vanilla.snap_px(inner.h - 2.0f32),
+    )
+    if !ready
+        || scene_r.w <= 1.0f32
+        || scene_r.h <= 1.0f32
+        || scene_r.w > marrow.UI_BLOCK_SCENE_MAX_DIM
+        || scene_r.h > marrow.UI_BLOCK_SCENE_MAX_DIM {
+        marrow.Ui.push_clip(inner)
         lbl_center("${id}.e", "No preview", inner.x + inner.w * 0.5f32, inner.y + inner.h * 0.5f32 - 4.0f32, COL_MUTED)
         marrow.Ui.pop_clip()
         return
     }
-    // Compute max extent for auto-fit.
-    let max_e: i32 = 1i32
-    let i: u64 = 0u64
-    while i < cs.gui_voxels.len() {
-        let (vx, vy, vz, _c) = cs.gui_voxels[i]
-        let ax: i32 = if vx < 0i16 { -vx.to_i32() } else { vx.to_i32() }
-        let ay: i32 = if vy < 0i16 { -vy.to_i32() } else { vy.to_i32() }
-        let az: i32 = if vz < 0i16 { -vz.to_i32() } else { vz.to_i32() }
-        if ax > max_e { max_e = ax }
-        if ay > max_e { max_e = ay }
-        if az > max_e { max_e = az }
-        i += 1u64
-    }
-    let min_side: f32 = if inner.w < inner.h { inner.w } else { inner.h }
-    let span: f32 = (max_e * 2i32 + 2i32).to_f32()
-    let scale: f32 = (min_side * 0.62f32 / span) * cs.prev_zoom
-    let px_sz: f32 = if scale < 2.0f32 { 2.0f32 } else { kit_vanilla.snap_px(scale + 0.6f32) }
-
-    let cyaw: f64 = std.f64.cos(cs.prev_yaw.to_f64() * DEG2RAD)
-    let syaw: f64 = std.f64.sin(cs.prev_yaw.to_f64() * DEG2RAD)
-    let cpit: f64 = std.f64.cos(cs.prev_pitch.to_f64() * DEG2RAD)
-    let spit: f64 = std.f64.sin(cs.prev_pitch.to_f64() * DEG2RAD)
-    let cx: f32 = inner.x + inner.w * 0.5f32
-    let cy: f32 = inner.y + inner.h * 0.5f32
-
-    // Painter's sort back-to-front (capped at 384 voxels -> tiny insertion sort).
-    let proj: Vec<(f32, f32, f32, u32)> = Vec.with_capacity<(f32, f32, f32, u32)>(cs.gui_voxels.len())
-    i = 0u64
-    while i < cs.gui_voxels.len() {
-        let (vx, vy, vz, col) = cs.gui_voxels[i]
-        i += 1u64
-        let x0: f64 = vx.to_f64(); let y0: f64 = vy.to_f64(); let z0: f64 = vz.to_f64()
-        let x1: f64 = x0 * cyaw + z0 * syaw
-        let z1: f64 = -x0 * syaw + z0 * cyaw
-        let y2: f64 = y0 * cpit - z1 * spit
-        let z2: f64 = y0 * spit + z1 * cpit
-        let sx: f32 = cx + x1.to_f32() * scale - px_sz * 0.5f32
-        let sy: f32 = cy - y2.to_f32() * scale - px_sz * 0.5f32
-        proj.push((z2.to_f32(), sx, sy, col))
-    }
-    let a: u64 = 1u64
-    while a < proj.len() {
-        let key: (f32, f32, f32, u32) = proj[a]
-        let (kz, _kx, _ky, _kc) = key
-        let j: u64 = a
-        while j > 0u64 {
-            let (pz, _px, _py, _pc) = proj[j - 1u64]
-            if pz <= kz { break }
-            proj[j] = proj[j - 1u64]
-            j -= 1u64
-        }
-        proj[j] = key
-        a += 1u64
-    }
-    let max_ef: f32 = max_e.to_f32() + 1.0f32
-    i = 0u64
-    while i < proj.len() {
-        let (z2, sx, sy, col) = proj[i]
-        i += 1u64
-        let norm: f32 = (z2 / max_ef + 1.0f32) * 0.5f32
-        let sh: u32 = clamp_i32(130i32 + (norm * 125.0f32).to_i32(), 110i32, 255i32).to_u32()
-        let sc: u32 = shade_rgba(col, sh, 255u32)
-        fill_rect(marrow.rect(sx, sy, px_sz, px_sz), sc)
-        if px_sz >= 4.0f32 {
-            fill_rect(marrow.rect(sx, sy, px_sz, 1.0f32), shade_rgba(col, 255u32, 255u32))
-            fill_rect(marrow.rect(sx, sy + px_sz - 1.0f32, px_sz, 1.0f32), shade_rgba(col, 95u32, 255u32))
-        }
-    }
+    let fl: u32 = if grayscale { marrow.UI_SCENE_GRAYSCALE } else { 0u32 }
+    marrow.Ui.push_clip(inner)
+    let _ = marrow.Ui.block_scene(
+        "${id}.bs",
+        SCENE_ID_GUI_PREVIEW,
+        scene_r,
+        cs.prev_yaw,
+        cs.prev_pitch,
+        0.0f32,
+        0.0f32,
+        cs.prev_zoom,
+        fl,
+    )
     marrow.Ui.pop_clip()
 }
 
@@ -547,7 +505,7 @@ priv fn draw_builder(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f3
     draw_cursor_and_tip(mut cat, cs, mx, my, tip, hh, hm)
 }
 
-priv fn draw_shape_card(mut cs: ClientState, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32, shift: bool) needs { marrow.Ui, marrow.Net } {
+priv fn draw_shape_card(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32, shift: bool) needs { marrow.Ui, marrow.Gpu, marrow.WorldRead, marrow.Net } {
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
     let pw: f32 = 340.0f32; let ph: f32 = 224.0f32
     let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
@@ -628,7 +586,7 @@ priv fn draw_shape_card(mut cs: ClientState, vw: f32, vh: f32, mx: f32, my: f32,
     lbl("rftb.sc.hint", "Shift: +/-10  Drag preview", lx, py + 186.0f32, COL_MUTED)
 
     // Right: interactive 3D voxel preview well
-    draw_voxel_preview(th, mut cs, "rftb.sc.pv", marrow.rect(px + 214.0f32, py + 20.0f32, 118.0f32, 172.0f32), mx, my, btns, scroll)
+    draw_voxel_preview(th, mut cs, mut cat, "rftb.sc.pv", marrow.rect(px + 214.0f32, py + 20.0f32, 118.0f32, 172.0f32), mx, my, btns, scroll, false)
 
     if cs.card_from_builder {
         if kit_vanilla.mc_button_sdk(th, "rftb.sc.back", "Back to Builder", true, marrow.rect(lx, py + 198.0f32, 110.0f32, 18.0f32)) {
@@ -844,7 +802,7 @@ priv fn draw_shield(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32
     draw_cursor_and_tip(mut cat, cs, mx, my, tip, hh, hm)
 }
 
-priv fn draw_scanner(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32, shift: bool) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+priv fn draw_scanner(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32, shift: bool) needs { marrow.Ui, marrow.Gpu, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
     let pw: f32 = 300.0f32; let ph: f32 = 220.0f32
     let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
@@ -880,12 +838,12 @@ priv fn draw_scanner(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f3
     lbl("rftb.sn.dm", "${cs.sc_dim.x}x${cs.sc_dim.y}x${cs.sc_dim.z}", px + 82.0f32, py + 115.0f32, COL_AQUA)
     lbl("rftb.sn.st", if cs.b_error.is_empty() { "ID: ${cs.sc_scan_id}" } else { cs.b_error.clone() }, px + 116.0f32, py + 20.0f32, COL_OK)
 
-    draw_voxel_preview(th, mut cs, "rftb.sn.pv", marrow.rect(px + 124.0f32, py + 32.0f32, 168.0f32, 96.0f32), mx, my, btns, scroll)
+    draw_voxel_preview(th, mut cs, mut cat, "rftb.sn.pv", marrow.rect(px + 124.0f32, py + 32.0f32, 168.0f32, 96.0f32), mx, my, btns, scroll, false)
     draw_player_inv(th, mut cat, "rftb.sn", px + 69.0f32, py + 134.0f32, mx, my, mut hh, mut hm)
     draw_cursor_and_tip(mut cat, cs, mx, my, tip, hh, hm)
 }
 
-priv fn draw_composer(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+priv fn draw_composer(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32) needs { marrow.Ui, marrow.Gpu, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
     let pw: f32 = 340.0f32; let ph: f32 = 248.0f32
     let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
@@ -925,7 +883,7 @@ priv fn draw_composer(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f
     draw_machine_slot(th, mut cat, "rftb.cp.out", 0u8, slot_at(cs, 0u64), px + 34.0f32, py + 196.0f32, mx, my, mut hh, mut hm)
 
     // Right: preview well + player inventory
-    draw_voxel_preview(th, mut cs, "rftb.cp.pv", marrow.rect(px + 124.0f32, py + 20.0f32, 206.0f32, 136.0f32), mx, my, btns, scroll)
+    draw_voxel_preview(th, mut cs, mut cat, "rftb.cp.pv", marrow.rect(px + 124.0f32, py + 20.0f32, 206.0f32, 136.0f32), mx, my, btns, scroll, false)
     draw_player_inv(th, mut cat, "rftb.cp", px + 146.0f32, py + 164.0f32, mx, my, mut hh, mut hm)
     draw_cursor_and_tip(mut cat, cs, mx, my, "", hh, hm)
 }
@@ -939,7 +897,7 @@ priv fn send_proj_set(cs: ClientState) needs { marrow.Net } {
     let _ = send_c2s_bytes(b)
 }
 
-priv fn draw_projector(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32) needs { marrow.Ui, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
+priv fn draw_projector(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: f32, mx: f32, my: f32, btns: u32, scroll: f32) needs { marrow.Ui, marrow.Gpu, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net } {
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
     let pw: f32 = 300.0f32; let ph: f32 = 224.0f32
     let px: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
@@ -969,7 +927,7 @@ priv fn draw_projector(mut cs: ClientState, mut cat: BlockCatalog, vw: f32, vh: 
         if draw_toggle_btn(th, "rftb.pr.sd", "Snd", (cs.pr_flags & 4u8) != 0u8, marrow.rect(px + 24.0f32, py + 115.0f32, 68.0f32, 16.0f32)) { cs.pr_flags = cs.pr_flags ^ 4u8; chg = true }
         if draw_toggle_btn(th, "rftb.pr.md", "3D", (cs.pr_flags & 16u8) != 0u8, marrow.rect(px + 96.0f32, py + 115.0f32, 68.0f32, 16.0f32)) { cs.pr_flags = cs.pr_flags ^ 16u8; chg = true }
         if chg { send_proj_set(cs) }
-        draw_voxel_preview(th, mut cs, "rftb.pr.pv", marrow.rect(px + 170.0f32, py + 42.0f32, 122.0f32, 90.0f32), mx, my, btns, scroll)
+        draw_voxel_preview(th, mut cs, mut cat, "rftb.pr.pv", marrow.rect(px + 170.0f32, py + 42.0f32, 122.0f32, 90.0f32), mx, my, btns, scroll, (cs.pr_flags & 8u8) != 0u8)
     } else {
         let snames: [str; 4] = ["N", "S", "W", "E"]
         let i: u64 = 0u64
@@ -1300,7 +1258,7 @@ priv fn draw_config(mut cs: ClientState, vw: f32, vh: f32) needs { marrow.Ui, ma
 }
 
 /// Renders the currently active RFTools Builder screen (if any).
-pub fn render_hud_gui(mut cs: ClientState, mut cat: BlockCatalog) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+pub fn render_hud_gui(mut cs: ClientState, mut cat: BlockCatalog) needs { marrow.Ui, marrow.Gpu, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
     if cs.screen_id == SCREEN_NONE { return }
     if marrow.Ui.is_screen_suspended() { return }
     let (vw, vh) = marrow.Ui.viewport()
@@ -1315,7 +1273,7 @@ pub fn render_hud_gui(mut cs: ClientState, mut cat: BlockCatalog) needs { marrow
 
     let sid: u16 = cs.screen_id
     if sid == SCREEN_BUILDER { draw_builder(mut cs, mut cat, vw, vh, mx, my) }
-    else if sid == SCREEN_SHAPE_CARD { draw_shape_card(mut cs, vw, vh, mx, my, btns, scroll, shift) }
+    else if sid == SCREEN_SHAPE_CARD { draw_shape_card(mut cs, mut cat, vw, vh, mx, my, btns, scroll, shift) }
     else if sid == SCREEN_CHAMBER_CTRL { draw_chamber_ctrl(mut cs, vw, vh) }
     else if sid == SCREEN_CHAMBER_DETAILS { draw_chamber_details(mut cs, mut cat, vw, vh, scroll) }
     else if sid == SCREEN_SHIELD { draw_shield(mut cs, mut cat, vw, vh, mx, my, btns) }

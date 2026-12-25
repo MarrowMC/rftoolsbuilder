@@ -991,6 +991,8 @@ priv fn add_template_block(mut pack: content.ContentPackBuilder, path: str, map_
     let _ = pack.set_block_sound(MOD_ID, path, .Glass)
     let ex: content.BlockExtras = content.block_extras_default()
     ex.flags = content.MBLX_PROPAGATES_SKYLIGHT
+        | content.MBLX_SKIP_SAME_NEIGHBOR
+        | content.MBLX_FULL_SHADE_BRIGHTNESS
     let _ = pack.set_block_extras(MOD_ID, path, ex)
     pack.add_item_in_tab(
         MOD_ID,
@@ -1024,7 +1026,13 @@ priv fn add_shielding_block(
     )
     let _ = pack.set_block_sound(MOD_ID, path, .Glass)
     let ex: content.BlockExtras = content.block_extras_default()
-    ex.flags = content.MBLX_ENTITY_INSIDE_EVENT | content.MBLX_PROPAGATES_SKYLIGHT
+    // Omit MBLX_PROPAGATES_SKYLIGHT so opaque=true (blockLight) dampens both sky and block light (15).
+    ex.flags = content.MBLX_ENTITY_INSIDE_EVENT
+        | content.MBLX_SKIP_SAME_NEIGHBOR
+        | content.MBLX_EMPTY_OCCLUSION
+        | content.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE
+        | content.MBLX_FULL_SHADE_BRIGHTNESS
+        | content.MBLX_FORCE_SOLID_ON
     ex.push_reaction = content.PUSH_IMMOVEABLE
     let _ = pack.set_block_extras(MOD_ID, path, ex)
 }
@@ -1129,6 +1137,9 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     let _ = pack.set_block_sound(MOD_ID, BLK_SUPPORT, .Glass)
     let sup_ex: content.BlockExtras = content.block_extras_default()
     sup_ex.flags = content.MBLX_PROPAGATES_SKYLIGHT
+        | content.MBLX_FULL_SHADE_BRIGHTNESS
+        | content.MBLX_SKIP_SAME_NEIGHBOR
+        | content.MBLX_EMPTY_OCCLUSION
     let _ = pack.set_block_extras(MOD_ID, BLK_SUPPORT, sup_ex)
 
     pack.add_block(
@@ -1209,7 +1220,10 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     )
     let _ = pack.set_block_sound(MOD_ID, BLK_INVISIBLE_MOVER, .Metal)
     let im_ex: content.BlockExtras = content.block_extras_default()
-    im_ex.flags = content.MBLX_RANDOM_TICKS | content.MBLX_PROPAGATES_SKYLIGHT
+    im_ex.flags = content.MBLX_RANDOM_TICKS
+        | content.MBLX_PROPAGATES_SKYLIGHT
+        | content.MBLX_EMPTY_OCCLUSION
+        | content.MBLX_FULL_SHADE_BRIGHTNESS
     im_ex.push_reaction = content.PUSH_IMMOVEABLE
     let _ = pack.set_block_extras(MOD_ID, BLK_INVISIBLE_MOVER, im_ex)
 
@@ -1242,6 +1256,11 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     sht.attack_speed = -2.8f32
     sht.enchantability = 15u16
     pack.add_item(MOD_ID, ITM_SUPER_HARVESTING_TOOL, sht)
+    let sht_ex: content.ItemExtras = content.item_extras_empty()
+    sht_ex.mineable_tag = "minecraft:mineable/pickaxe"
+    sht_ex.flags = content.MITX_FLAG_HAS_TOOL_DAMAGE
+    sht_ex.tool_damage_per_block = 0u8
+    let _ = pack.set_item_extras(MOD_ID, ITM_SUPER_HARVESTING_TOOL, sht_ex)
 
     pack.add_item_in_tab(MOD_ID, ITM_VEHICLE_CARD, make_item_def(1u16, content.ITEM_PLAIN, 0u64, 0u32), MOD_ID, TAB_PATH)
     add_card_item(mut pack, ITM_VEHICLE_CONTROL_MODULE, content.ITEM_USE_FIRST)

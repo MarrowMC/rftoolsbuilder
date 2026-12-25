@@ -2,7 +2,7 @@
   "version": 1,
   "id": "03_storagedrawers_coload_720p",
   "title": "RFTools Builder + Storage Drawers: Cross-Mod PortBus Co-Load (1280x720)",
-  "description": "Verifies Builder extracts oak_planks directly from a Storage Drawers oak_full_drawers_1 above it over PortBus to build a 3x3x3 hollow box with zero traps.",
+  "description": "Verifies Builder extracts oak_planks from a Storage Drawers oak_full_drawers_1 over PortBus to build a 3x3x3 hollow box, AND Clearing Quarry mines 9 diamond_ore directly into a second Storage Drawers oak_full_drawers_1 over PortBus with zero dropped items or traps.",
   "mods": [
     "rftoolsbuilder",
     "storagedrawers"
@@ -907,6 +907,641 @@
         4
       ],
       "block": "minecraft:air"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 8 64 0 rftoolsbuilder:builder[facing=north]"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/setblock 8 65 0 storagedrawers:oak_full_drawers_1[facing=north]"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with rftoolsbuilder:shape_card_quarry_clear 1"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:diamond 1"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          7,
+          64,
+          3
+        ],
+        "max": [
+          9,
+          64,
+          5
+        ],
+        "id": "minecraft:diamond_ore"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/kill @e[type=minecraft:item]"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 1
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          8.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 4,
+        "dim": 0
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          8.5,
+          64,
+          -1.6
+        ],
+        "yaw": 0,
+        "pitch": 32,
+        "dim": 0
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 320,
+        "y": 180,
+        "button": 1,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 248,
+        "y": 269,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 227,
+        "y": 112,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 233,
+        "y": 166,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 333,
+        "y": 97,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 132,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 177,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 150,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 349,
+        "y": 168,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 213,
+        "y": 275,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 419,
+        "y": 101,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 30
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 8000,
+      "poll_ms": 50
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        7,
+        64,
+        3
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        8,
+        64,
+        4
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        9,
+        64,
+        5
+      ],
+      "block": "minecraft:air"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute unless entity @e[type=minecraft:item,x=5,y=62,z=0,dx=8,dy=6,dz=8] run setblock 20 64 -20 minecraft:emerald_block"
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "type": "block_state",
+      "pos": [
+        20,
+        64,
+        -20
+      ],
+      "block": "minecraft:emerald_block"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          8.5,
+          64.6,
+          -2.6
+        ],
+        "yaw": 0,
+        "pitch": 4,
+        "dim": 0
+      },
+      "phase": "quarry_sd"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "coload_02_quarry_drawer_720p.png",
+      "phase": "quarry_sd"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "coload_02_quarry_drawer_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
     }
   ],
   "assertions": [

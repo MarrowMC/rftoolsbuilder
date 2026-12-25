@@ -24,6 +24,11 @@ priv const T_TMPL_RED: u32 = 16u32
 priv const T_SH_TR: u32 = 17u32
 priv const T_SH_SO: u32 = 18u32
 priv const T_INV_MOV: u32 = 19u32
+priv const T_SH_CU: u32 = 20u32
+priv const T_WHITE_CONC: u32 = 21u32
+priv const T_STAIR_N: u32 = 22u32
+priv const T_STAIR_E: u32 = 23u32
+priv const T_HONEY: u32 = 24u32
 
 priv fn t_reg(
     sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
@@ -84,6 +89,26 @@ priv fn t_setup_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     t_reg(sim, T_SH_TR, "rftoolsbuilder:shielding_translucent", "rftoolsbuilder:shielding_translucent", "", k, -1.0f32, "", 0u8)
     t_reg(sim, T_SH_SO, "rftoolsbuilder:shielding_solid", "rftoolsbuilder:shielding_solid", "", k, -1.0f32, "", 0u8)
     t_reg(sim, T_INV_MOV, "rftoolsbuilder:invisible_mover", "rftoolsbuilder:invisible_mover", "", k, -1.0f32, "", 0u8)
+    t_reg(sim, T_SH_CU, "rftoolsbuilder:shielding_cutout", "rftoolsbuilder:shielding_cutout", "", k, -1.0f32, "", 0u8)
+    t_reg(sim, T_WHITE_CONC, "minecraft:white_concrete", "minecraft:white_concrete", "minecraft:white_concrete", solid, 1.8f32, "", 0u8)
+    t_reg(sim, T_STAIR_N, "minecraft:oak_stairs[facing=north]", "minecraft:oak_stairs", "minecraft:oak_stairs", k, 2.0f32, "", 0u8)
+    t_reg(sim, T_STAIR_E, "minecraft:oak_stairs[facing=east]", "minecraft:oak_stairs", "minecraft:oak_stairs", k, 2.0f32, "", 0u8)
+    t_reg(sim, T_HONEY, "testmod:honey[level=0]", "testmod:honey", "", k | marrow.BLOCK_REPLACEABLE | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_SOURCE, 100.0f32, "testmod:honey", marrow.BLOCK_META_HAS_FLUID | marrow.BLOCK_META_FLUID_SOURCE)
+
+    // Fluids for `fluid_to_block` / `fluid_pickup_block` / `fluid_place_block`.
+    marrow.sim_set_fluid_block(sim, id_hash("minecraft:water"), T_WATER, id_hash("minecraft:water_bucket"))
+    marrow.sim_set_fluid_block(sim, id_hash("minecraft:lava"), T_LAVA, id_hash("minecraft:lava_bucket"))
+    marrow.sim_set_fluid_block(sim, id_hash("testmod:honey"), T_HONEY, id_hash("testmod:honey_bucket"))
+
+    // Loot tables for `roll_block_loot` (normal first, silk_only second so reverse scan prefers silk when forced).
+    let norm_drop: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: id_hash("minecraft:diamond"), count: 1u32, meta_id: 0u32 }]
+    let silk_drop: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: id_hash("minecraft:diamond_ore"), count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, T_ORE, false, norm_drop)
+    marrow.sim_set_roll_block_loot(sim, T_ORE, true, silk_drop)
+
+    // Authoritative `block_state_transform` for oak stairs CW 90.
+    marrow.sim_set_block_state_transform(sim, T_STAIR_N, marrow.BLOCK_ROT_CW_90, marrow.BLOCK_MIRROR_NONE, T_STAIR_E)
+    marrow.sim_set_block_state_transform(sim, T_STAIR_E, marrow.BLOCK_ROT_CCW_90, marrow.BLOCK_MIRROR_NONE, T_STAIR_N)
 }
 
 priv fn t_make_card(path: str, cd: ShapeCardData) -> SavedStack {
@@ -107,6 +132,21 @@ test "content_pack_builds_with_exact_counts" {
     assert content.count_of(raw.view_of(), content.TBL_SOUND) == 1u32
     assert content.count_of(raw.view_of(), content.TBL_KEYBIND) == 1u32
     assert content.count_of(raw.view_of(), content.TBL_STATE_PROP) == 6u32
+    // Verify MBLX_* flags on support_block, shielding_*, and invisible_mover.
+    let .Some(sup_ex) = content.find_block_extras_by_hash(raw.view_of(), rftb_hash(BLK_SUPPORT)) else { assert false; return }
+    assert (sup_ex.flags & content.MBLX_FULL_SHADE_BRIGHTNESS) != 0u32
+    assert (sup_ex.flags & content.MBLX_SKIP_SAME_NEIGHBOR) != 0u32
+    assert (sup_ex.flags & content.MBLX_EMPTY_OCCLUSION) != 0u32
+    let .Some(sh_ex) = content.find_block_extras_by_hash(raw.view_of(), rftb_hash(BLK_SHIELDING_TRANSLUCENT)) else { assert false; return }
+    assert (sh_ex.flags & content.MBLX_ENTITY_INSIDE_EVENT) != 0u32
+    assert (sh_ex.flags & content.MBLX_SKIP_SAME_NEIGHBOR) != 0u32
+    assert (sh_ex.flags & content.MBLX_EMPTY_OCCLUSION) != 0u32
+    assert (sh_ex.flags & content.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE) != 0u32
+    assert (sh_ex.flags & content.MBLX_FORCE_SOLID_ON) != 0u32
+    assert (sh_ex.flags & content.MBLX_PROPAGATES_SKYLIGHT) == 0u32
+    let .Some(im_ex) = content.find_block_extras_by_hash(raw.view_of(), rftb_hash(BLK_INVISIBLE_MOVER)) else { assert false; return }
+    assert (im_ex.flags & content.MBLX_RANDOM_TICKS) != 0u32
+    assert (im_ex.flags & content.MBLX_EMPTY_OCCLUSION) != 0u32
 }
 
 test "all_16_shapes_solid_hollow_composition_and_scan" {
@@ -479,7 +519,7 @@ test "simhost_builder_build_void_quarry_pump_liquid_and_support" {
         assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 5i32) == T_BEDROCK
         assert marrow.WorldRead.get_block(0i32, 1i32, 64i32, 5i32) == T_CHEST
 
-        // 3. Quarry card voids VOID_STONE -> dirt, and fails closed on diamond_ore pending GAP-BG2-04.
+        // 3. Quarry (normal, clearing silk, fortune III) via `roll_block_loot` + overflow safety.
         marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 10i32, T_STONE)
         marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 10i32, T_ORE)
         let qcd: ShapeCardData = ShapeCardData.default()
@@ -490,10 +530,39 @@ test "simhost_builder_build_void_quarry_pump_liquid_and_support" {
         builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
         let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
         assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 10i32) == T_DIRT
-        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 10i32) == T_ORE
-        assert bs.last_error.contains("GAP-BG2-04")
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 10i32) == T_DIRT
+        // Note: SimHost single-species PortBus above still holds 4 stone, so diamond either inserted or buffered in overflow (never voided!).
+        let got_dia: i64 = marrow.WorldWrite.port_extract(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:diamond"), 0u32, 64i64, false)
+        let ov_dia: u32 = if !bs.overflow.is_empty() && bs.overflow[0u64].item_hash == id_hash("minecraft:diamond") { bs.overflow[0u64].count } else { 0u32 }
+        assert got_dia + ov_dia.to_i64() == 1i64
+        // Drain leftover stone and flush any overflow diamond into the now-empty chest.
+        let _ = marrow.WorldWrite.port_extract(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:stone"), 0u32, 64i64, false)
+        if !bs.overflow.is_empty() {
+            let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+            assert bs.overflow.is_empty()
+            assert marrow.WorldWrite.port_extract(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:diamond"), 0u32, 64i64, false) == 1i64
+        }
 
-        // 4. Pump & Liquid card with PortBus fluid tank below Builder.
+        // 3b. Clearing Silk Touch Quarry drops `diamond_ore` and leaves air.
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 10i32, T_ORE)
+        let q1: ShapeCardData = ShapeCardData.default()
+        q1.shape = .Box; q1.solid = true; q1.dim = pos3(1i32, 1i32, 1i32); q1.offset = pos3(0i32, 0i32, 10i32)
+        bs.slot_card = t_make_card(ITM_SHAPE_QUARRY_CLEAR_SILK, q1)
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 10i32) == T_AIR
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:diamond_ore"), 0u32, 64i64, false) == 1i64
+
+        // 3c. Fortune III Quarry interns the `minecraft:fortune: 3` component patch and mines cleanly.
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 10i32, T_ORE)
+        bs.slot_card = t_make_card(ITM_SHAPE_QUARRY_CLEAR_FORTUNE, q1)
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert cat.fortune_meta_id != 0u32 && cat.fortune_meta_id != marrow.META_ID_INVALID
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 10i32) == T_AIR
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:diamond"), 0u32, 64i64, false) == 1i64
+
+        // 4. Pump & Liquid card with PortBus fluid tank below Builder (vanilla water + modded fluid!).
         assert marrow.WorldWrite.port_register(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 4000i64)
         marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, T_WATER)
         let pcd: ShapeCardData = ShapeCardData.default()
@@ -502,11 +571,30 @@ test "simhost_builder_build_void_quarry_pump_liquid_and_support" {
         builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
         let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
         assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_AIR
-        // Place it back with Liquid card!
+        // Place water back with Liquid card!
         bs.slot_card = t_make_card(ITM_SHAPE_LIQUID, pcd)
         builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
         let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
         assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_WATER
+        // Non-clearing Pump replaces modded fluid with dirt, then Liquid card places modded fluid back!
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, T_HONEY)
+        bs.slot_card = t_make_card(ITM_SHAPE_PUMP, pcd)
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_DIRT
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, T_AIR)
+        bs.slot_card = t_make_card(ITM_SHAPE_LIQUID, pcd)
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_HONEY
+        // Unplaceable unknown fluid stays untouched in the tank (zero void!).
+        marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, T_AIR)
+        let h_unk: u64 = id_hash("testmod:gas_only")
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, h_unk, 0u32, 1000i64, false) == 1000i64
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_AIR
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, h_unk, 0u32, 1000i64, false) == 1000i64
     }
     marrow.sim_close(move sim)
 }
@@ -661,4 +749,199 @@ test "simhost_net_c2s_security_and_rate_limit" {
         assert rate_allow(mut rb, 25u64)
     }
     marrow.sim_close(move sim)
+}
+
+test "simhost_be_nbt_rotation_crossdim_shield_policy_damage_and_scenes" {
+    // Pure helpers: te_mode CSV parsing, horizfacing rotation, voxel pack/unpack.
+    assert csv_contains_block("minecraft:chest=2.0, furnace", "minecraft:chest")
+    assert csv_contains_block("minecraft:chest=2.0, furnace", "minecraft:furnace")
+    assert !csv_contains_block("minecraft:chest=2.0", "minecraft:barrel")
+    let tcfg: RftbConfig = RftbConfig.default()
+    tcfg.te_mode = .Blacklist; tcfg.te_list = "minecraft:spawner"
+    assert is_te_allowed(tcfg, "minecraft:chest")
+    assert !is_te_allowed(tcfg, "minecraft:spawner")
+    tcfg.te_mode = .Whitelist
+    assert is_te_allowed(tcfg, "minecraft:spawner")
+    assert !is_te_allowed(tcfg, "minecraft:chest")
+    tcfg.te_mode = .Forbidden
+    assert !is_te_allowed(tcfg, "minecraft:chest")
+    assert rotate_horizfacing_name("rftoolsbuilder:mover_control[facing=up,horizfacing=north]", .Rot90) == "rftoolsbuilder:mover_control[facing=up,horizfacing=east]"
+    assert unpack_voxel_sid(pack_voxel_sid(42u32)) == 42u32
+    assert unpack_voxel_sid(0x5CC8_FFFFu32) == 0u32
+
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let nbt_a: [u8; 5] = [10u8, 0u8, 0u8, 42u8, 0u8]
+    let nbt_b: [u8; 5] = [10u8, 0u8, 0u8, 99u8, 0u8]
+    marrow.sim_set_block_entity_nbt(sim, 0i32, 21i32, 65i32, 21i32, false, nbt_a)
+    let mob_id: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, marrow.Vec3d { x: 21.5f64, y: 65.0f64, z: 21.5f64 }, 0.3f32, 1.95f32, 20.0f32)
+    let _ = marrow.sim_set_entity_flags(sim, mob_id, marrow.ENTITY_FLAG_HOSTILE)
+    let _ = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        srv.cfg.free_energy = true
+        let cat: BlockCatalog = BlockCatalog.new()
+
+        // 1. Space Chamber BE NBT Move + Swap + Copy anti-dupe.
+        let ch0: ChamberChannel = ChamberChannel { channel: 0i32, dim: 0i32, min_c: pos3(21i32, 65i32, 21i32), max_c: pos3(21i32, 65i32, 21i32), valid: true }
+        srv.world.chambers.insert(0i32, ch0)
+        let bpos: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, T_BUILDER)
+        marrow.WorldWrite.set_block(0i32, 21i32, 65i32, 21i32, T_CHEST)
+        let scd: ShapeCardData = ShapeCardData.default()
+        scd.channel = 0i32
+        let bs: BuilderState = BuilderState.new()
+        bs.rs_mode = .Ignored; bs.mode = .Move; bs.wait_mode = true
+        bs.slot_card = t_make_card(ITM_SPACE_CHAMBER_CARD, scd)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 21i32, 65i32, 21i32) == T_AIR
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 1i32) == T_CHEST
+        if read_be_nbt(0i32, pos3(0i32, 64i32, 1i32)) is .Some(got_a) {
+            assert got_a.len() == 5u64 && got_a[3u64] == 42u8
+        } else { assert false }
+
+        // Swap two identical-state chests with distinct NBT!
+        marrow.WorldWrite.set_block(0i32, 21i32, 65i32, 21i32, T_CHEST)
+        assert marrow.WorldWrite.set_block_entity_nbt(0i32, 21i32, 65i32, 21i32, marrow.BE_NBT_INCLUDE_COMPONENTS, nbt_b)
+        bs.mode = .Swap
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        if read_be_nbt(0i32, pos3(21i32, 65i32, 21i32)) is .Some(sw_src) {
+            assert sw_src[3u64] == 42u8
+        } else { assert false }
+        if read_be_nbt(0i32, pos3(0i32, 64i32, 1i32)) is .Some(sw_dst) {
+            assert sw_dst[3u64] == 99u8
+        } else { assert false }
+
+        // Copy places an empty chest from storage above (never copying source NBT!).
+        let bpos2: DimPos = dpos(0i32, 10i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, 10i32, 64i32, 0i32, T_BUILDER)
+        assert marrow.WorldWrite.port_register(0i32, 10i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 16i64)
+        assert marrow.WorldWrite.port_insert(0i32, 10i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:chest"), 0u32, 1i64, false) == 1i64
+        let bc: BuilderState = BuilderState.new()
+        bc.rs_mode = .Ignored; bc.mode = .Copy; bc.slot_card = t_make_card(ITM_SPACE_CHAMBER_CARD, scd)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos2, mut bc)
+        assert marrow.WorldRead.get_block(0i32, 10i32, 64i32, 1i32) == T_CHEST
+        assert read_be_nbt(0i32, pos3(10i32, 64i32, 1i32)).is_none()
+
+        // 2. Authoritative `block_state_transform` rotation on Space Chamber Move.
+        marrow.WorldWrite.set_block(0i32, 21i32, 65i32, 21i32, T_STAIR_N)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 1i32, T_AIR)
+        bs.mode = .Move; bs.rotate = .Rot90
+        builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, 1i32) == T_STAIR_E
+
+        // 3. Cross-dim non-player `entity_teleport` (chamber in dim 0 -> Builder in dim -1).
+        let nbpos: DimPos = dpos(-1i32, 0i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(-1i32, 0i32, 64i32, 0i32, T_BUILDER)
+        let nb: BuilderState = BuilderState.new()
+        nb.rs_mode = .Ignored; nb.mode = .Move; nb.entity_mode = true
+        nb.slot_card = t_make_card(ITM_SPACE_CHAMBER_CARD, scd)
+        let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, nbpos, mut nb)
+
+        // 4. Shield selective collision policy + `apply_damage_ex` (DMG_EX_AS_PLAYER + Looting III + shard spend).
+        let spos: DimPos = dpos(0i32, -30i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, -29i32, 64i32, 0i32, T_TMPL_BLUE)
+        let sh: ShieldState = ShieldState.new(1u8)
+        sh.damage_mode = .Player
+        sh.filters.push(ShieldFilter { kind: .Player, action: SHIELD_ACT_PASS, player_name: "Alice" })
+        sh.filters.push(ShieldFilter { kind: .Hostile, action: SHIELD_ACT_SOLID | SHIELD_ACT_DAMAGE, player_name: "" })
+        sh.slot_shard = SavedStack { item_hash: rftb_hash(ITM_DIMENSIONAL_SHARD), count: 5u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+        assert shield_compose(srv.cfg, srv.world.scans, mut cat, mut srv.world.shield_owner, spos, mut sh, false)
+        // Non-10th tick does not damage; 10th tick damages with Looting 3 and consumes 2 shards (5 -> 3).
+        assert !shield_on_entity_inside(srv.cfg, 11u64, mut sh, mob_id.bits)
+        assert shield_on_entity_inside(srv.cfg, 20u64, mut sh, mob_id.bits)
+        assert sh.slot_shard.count == 3u32
+
+        // 5. Client: Shield RGB tint batch + GUI/Projector/Mover retained `block_scene_*`.
+        let cs: ClientState = ClientState.new()
+        let sbl: Vec<Pos3> = Vec.new<Pos3>()
+        sbl.push(pos3(-29i32, 64i32, 0i32))
+        cs.vis_shields.insert(spos, ClientShieldVis {
+            pos: spos, rev: 1u32, mimic_active: false, mimic_state_id: 0u32, tint_rgba: 0xFF33_66FFu32, blocks: move sbl,
+        })
+        cs.mimics_dirty = true
+        let pvox: Vec<(i16, i16, i16, u32)> = Vec.new<(i16, i16, i16, u32)>()
+        pvox.push((0i16, 0i16, 0i16, pack_voxel_sid(T_STONE)))
+        pvox.push((1i16, 0i16, 0i16, 0x5CC8_FFFFu32))
+        cs.vis_projectors.insert(dpos(0i32, 2i32, 4i32, 2i32), ClientProjectorVis {
+            pos: dpos(0i32, 2i32, 4i32, 2i32), rev: 1u32, projecting: true,
+            scale_int: 25i32, offset_int: 50i32, angle_int: 45i32,
+            auto_rotate: false, scanline: true, grayscale: true, render_models: true,
+            card: ShapeCardData.default(), voxels: move pvox,
+        })
+        let mbl: Vec<(u8, u8, u8, u32, u8)> = Vec.new<(u8, u8, u8, u32, u8)>()
+        mbl.push((0u8, 0u8, 0u8, pack_voxel_sid(T_STONE), 0u8))
+        cs.vis_movers.insert(dpos(0i32, 4i32, 64i32, 4i32), ClientMoverVis {
+            pos: dpos(0i32, 4i32, 64i32, 4i32), name: "A", offset: pos3(0i32, 1i32, 0i32),
+            moving: false, dest: pos3(4i32, 64i32, 4i32), start_tick: 0u64, duration_ticks: 0u64,
+            sync_progress: 0.0f32, recv_client_tick: 0u64, vehicle_name: "Lift", dest_name: "",
+            blocks: move mbl, stations: Vec.new<str>(),
+        })
+        cs.gui_voxels.push((0i16, 0i16, 0i16, pack_voxel_sid(T_ORE)))
+        cs.gui_voxels_rev += 1u32
+        assert sync_gui_preview_scene(mut cs, mut cat)
+        render_world_3d(mut cs, mut cat)
+    }
+
+    // Inspect recorded SimHost calls (including active collision policy before decompose).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.automation.teleport_calls.len() == 1u64
+        assert st.automation.teleport_calls[0u64].dim == -1i32
+        assert st.automation.damage_ex_calls.len() == 1u64
+        assert (st.automation.damage_ex_calls[0u64].flags & marrow.DMG_EX_AS_PLAYER) != 0u32
+        assert st.automation.damage_ex_calls[0u64].looting_level == 3u8
+        assert st.block_policy.policies.len() == 1u64
+        assert (st.block_policy.policies[0u64].flags & marrow.COLL_POLICY_INSET_CONTACT) != 0u32
+        assert st.block_policy.policies[0u64].rules.len() == 2u64
+        assert st.block_policy.policies[0u64].rules[0u64].match_kind == marrow.COLL_MATCH_PLAYER_NAME_HASH
+        assert st.block_policy.policies[0u64].rules[0u64].solid == 0u8
+        assert st.block_policy.policies[0u64].rules[1u64].match_kind == marrow.COLL_MATCH_HOSTILE
+        assert st.block_policy.policies[0u64].rules[1u64].solid == 1u8
+        assert st.block_policy.bindings.len() == 1u64
+        assert st.block_policy.tints.len() == 1u64
+        assert st.block_policy.tints[0u64].tint_rgba == 0xFF33_66FFu32
+        assert st.block_scene.scenes.len() == 3u64
+        assert st.block_scene.scene_draws.len() == 2u64
+        let pd: marrow.SimBlockSceneDraw = st.block_scene.scene_draws[0u64]
+        assert (pd.flags & marrow.SCENE_DRAW_ROTATE_CENTER) != 0u32
+        assert (pd.flags & marrow.SCENE_DRAW_GRAYSCALE) != 0u32
+    })
+
+    // Clearing the shield policy removes both policy and bindings.
+    provide { marrow.SimHost(sim) } {
+        shield_clear_policy(dpos(0i32, -30i32, 64i32, 0i32))
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        assert st.block_policy.policies.is_empty()
+        assert st.block_policy.bindings.is_empty()
+    })
+    marrow.sim_close(move sim)
+}
+
+test "pending_drops_rfpd_codec_roundtrip_and_corruption" {
+    let empty: [PendingDrop; 0] = []
+    let e_raw: Vec<u8> = encode_pending_drops(empty)
+    let .Some(e_dec) = decode_pending_drops(e_raw.view_of()) else { assert false; return }
+    assert e_dec.is_empty()
+
+    let list: Vec<PendingDrop> = Vec.new<PendingDrop>()
+    list.push(PendingDrop {
+        pos: dpos(-1i32, 12i32, 64i32, -7i32),
+        stack: SavedStack { item_hash: rftb_hash(BLK_BUILDER), count: 1u32, meta_id: 0u32, mcp1: [1u8, 2u8, 3u8, 4u8] },
+    })
+    let raw: Vec<u8> = encode_pending_drops(list.view_of())
+    let .Some(dec) = decode_pending_drops(raw.view_of()) else { assert false; return }
+    assert dec.len() == 1u64
+    assert dec[0u64].pos == dpos(-1i32, 12i32, 64i32, -7i32)
+    assert dec[0u64].stack.item_hash == rftb_hash(BLK_BUILDER)
+    assert dec[0u64].stack.mcp1.len() == 4u64 && dec[0u64].stack.mcp1[2u64] == 3u8
+
+    // Truncation and bit-flip fail closed.
+    assert decode_pending_drops(raw[0u64..raw.len() - 1u64]).is_none()
+    let bad: Vec<u8> = raw.clone()
+    bad[10u64] = bad[10u64] ^ 0x40u8
+    assert decode_pending_drops(bad.view_of()).is_none()
 }

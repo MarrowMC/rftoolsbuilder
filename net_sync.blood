@@ -15,7 +15,7 @@ priv fn w_voxels(mut b: std.bytes.Bytes, vox: [(i16, i16, i16, u32)]) {
     }
 }
 
-priv fn r_voxels(mut cat: BlockCatalog, src: [u8], mut c: Cur) -> Vec<(i16, i16, i16, u32)> needs { marrow.WorldRead } {
+priv fn r_voxels(src: [u8], mut c: Cur) -> Vec<(i16, i16, i16, u32)> {
     let n: u64 = r_u16(src, mut c).to_u64()
     if c.bad || n > MAX_PKT_VOXELS || c.off + n * 10u64 > src.len() {
         c.bad = true
@@ -27,8 +27,8 @@ priv fn r_voxels(mut cat: BlockCatalog, src: [u8], mut c: Cur) -> Vec<(i16, i16,
         let x: i16 = r_i16(src, mut c)
         let y: i16 = r_i16(src, mut c)
         let z: i16 = r_i16(src, mut c)
-        let col: u32 = resolve_voxel_color(mut cat, r_u32(src, mut c))
-        out.push((x, y, z, col))
+        let raw: u32 = r_u32(src, mut c)
+        out.push((x, y, z, raw))
         i += 1u64
     }
     out
@@ -39,6 +39,12 @@ pub fn close_player_session(mut srv: ServerState, player_id: u32) needs { marrow
     if srv.sessions.remove(player_id) is .Some(sess) {
         if !sess.cursor.is_empty() {
             give_or_drop_player(player_id, mut sess.cursor)
+            if !sess.cursor.is_empty() {
+                let pdim: i32 = marrow.WorldRead.player_dim(player_id)
+                let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+                let dp: DimPos = dpos(pdim, std.f64.floor(pp.x).to_i32(), std.f64.floor(pp.y).to_i32(), std.f64.floor(pp.z).to_i32())
+                drop_or_queue(mut srv.pending_drops, dp, mut sess.cursor)
+            }
         }
     }
 }
@@ -134,7 +140,7 @@ pub fn send_session_gui(
             chash = sh.key.bits
             read_shape_card_live(stack_meta_id(sh))
         }
-        let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 384u64)
+        let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 1024u64)
         b.push_byte(S2C_GUI_SHAPE_CARD)
         w_bool(mut b, open_now)
         w_bool(mut b, from_b)
@@ -235,7 +241,7 @@ pub fn send_session_gui(
         let pcard: ShapeCardData = ShapeCardData.default()
         pcard.shape = .Scan; pcard.solid = true; pcard.scan_id = st.scan_id; pcard.dim = st.data_dim
         let vox: Vec<(i16, i16, i16, u32)> = if st.scan_id > 0i32 {
-            build_preview_voxels(mut cat, srv.world.scans, pcard, 384u64)
+            build_preview_voxels(mut cat, srv.world.scans, pcard, 1024u64)
         } else { Vec.new<(i16, i16, i16, u32)>() }
         b.push_byte(S2C_GUI_SCANNER)
         w_bool(mut b, open_now)
@@ -275,7 +281,7 @@ pub fn send_session_gui(
             i += 1u64
         }
         let cd: ShapeCardData = composer_build_card(st)
-        let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 384u64)
+        let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 1024u64)
         w_voxels(mut b, vox.view_of())
         srv.world.composers.insert(pos, move st)
         let _ = send_s2c_bytes(player_id, b)
@@ -285,7 +291,7 @@ pub fn send_session_gui(
         let .Some(st) = srv.world.projectors.remove(pos) else { return }
         let s0: SlotSnap = saved_to_snap(mut st.slot_card)
         let vox: Vec<(i16, i16, i16, u32)> = if !st.slot_card.is_empty() {
-            build_preview_voxels(mut cat, srv.world.scans, read_shape_card_saved(st.slot_card), 384u64)
+            build_preview_voxels(mut cat, srv.world.scans, read_shape_card_saved(st.slot_card), 1024u64)
         } else { Vec.new<(i16, i16, i16, u32)>() }
         b.push_byte(S2C_GUI_PROJECTOR)
         w_bool(mut b, open_now)
@@ -480,29 +486,48 @@ pub fn broadcast_visuals(
         }
     }
 
-    // Shield mimics (only when active in Mimic mode)
+    // Shield mimics and 24-bit RGB tints (chunked in 4096-block relative i16 batches, up to 32768 for T4).
     let sk: [DimPos] = srv.world.shields.keys_view()
     i = 0u64
     while i < sk.len() {
         let dp: DimPos = sk[i]
         i += 1u64
         if srv.world.shields.get_view(dp) is .Some(st) {
-            if st.active && st.render_mode == .Mimic && st.mimic_state_id != 0u32 && !st.blocks.is_empty() {
-                let n: u64 = if st.blocks.len() > 4096u64 { 4096u64 } else { st.blocks.len() }
-                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + n * 12u64)
-                b.push_byte(S2C_VIS_SHIELD)
-                w_dpos(mut b, dp)
-                b.push_u32_le(st.visual_rev)
-                b.push_u32_le(st.mimic_state_id)
-                b.push_u16_le(n.to_u16())
-                let j: u64 = 0u64
-                while j < n {
-                    let rb: RelShieldBlock = st.blocks[j]
-                    w_pos3(mut b, pos3(dp.x + rb.dx.to_i32(), dp.y + rb.dy.to_i32(), dp.z + rb.dz.to_i32()))
-                    j += 1u64
+            if st.active && !st.blocks.is_empty() {
+                let is_mimic: bool = st.render_mode == .Mimic && st.mimic_state_id != 0u32
+                let eff_invis: bool = st.render_mode == .Invisible && srv.cfg.allow_invisible_shield
+                let rgb: u32 = st.color & 0x00FF_FFFFu32
+                let tint_rgba: u32 = if !is_mimic && !eff_invis && rgb != 0x00FF_FFFFu32 {
+                    (rgb << 8u32) | 0xFFu32
+                } else {
+                    0u32
                 }
-                pi = 0u64
-                while pi < pcnt { let _ = send_s2c_bytes(pbuf[pi], b); pi += 1u64 }
+                let msid: u32 = if is_mimic { st.mimic_state_id } else { 0u32 }
+                if msid != 0u32 || tint_rgba != 0u32 {
+                    let total: u64 = if st.blocks.len() > 32768u64 { 32768u64 } else { st.blocks.len() }
+                    let off: u64 = 0u64
+                    while off < total {
+                        let rem: u64 = total - off
+                        let cn: u64 = if rem > 4096u64 { 4096u64 } else { rem }
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64 + cn * 6u64)
+                        b.push_byte(S2C_VIS_SHIELD)
+                        w_dpos(mut b, dp)
+                        b.push_u32_le(st.visual_rev)
+                        b.push_u32_le(msid)
+                        b.push_u32_le(tint_rgba)
+                        w_bool(mut b, off > 0u64)
+                        b.push_u16_le(cn.to_u16())
+                        let j: u64 = 0u64
+                        while j < cn {
+                            let rb: RelShieldBlock = st.blocks[off + j]
+                            w_i16(mut b, rb.dx); w_i16(mut b, rb.dy); w_i16(mut b, rb.dz)
+                            j += 1u64
+                        }
+                        pi = 0u64
+                        while pi < pcnt { let _ = send_s2c_bytes(pbuf[pi], b); pi += 1u64 }
+                        off += cn
+                    }
+                }
             }
         }
     }
@@ -516,7 +541,7 @@ pub fn broadcast_visuals(
         if srv.world.projectors.get_view(dp) is .Some(st) {
             if st.projecting && !st.slot_card.is_empty() {
                 let cd: ShapeCardData = read_shape_card_saved(st.slot_card)
-                let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 512u64)
+                let vox: Vec<(i16, i16, i16, u32)> = build_preview_voxels(mut cat, srv.world.scans, cd, 1536u64)
                 let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + vox.len() * 10u64)
                 b.push_byte(S2C_VIS_PROJECTOR)
                 w_dpos(mut b, dp)
@@ -542,7 +567,7 @@ pub fn broadcast_visuals(
             if !st.slot_card.is_empty() {
                 let vd: VehicleData = read_vehicle_saved(st.slot_card)
                 if !vd.blocks.is_empty() {
-                    let bn: u64 = if vd.blocks.len() > 2048u64 { 2048u64 } else { vd.blocks.len() }
+                    let bn: u64 = if vd.blocks.len() > 4096u64 { 4096u64 } else { vd.blocks.len() }
                     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + bn * 8u64)
                     b.push_byte(S2C_VIS_MOVER)
                     w_dpos(mut b, dp)
@@ -700,13 +725,40 @@ pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) n
         let dp: DimPos = r_dpos(src, mut c)
         let rev: u32 = r_u32(src, mut c)
         let msid: u32 = r_u32(src, mut c)
+        let tint: u32 = r_u32(src, mut c)
+        let append: bool = r_bool(src, mut c)
         let n: u64 = r_u16(src, mut c).to_u64()
-        if c.bad || n > 4096u64 || c.off + n * 12u64 > src.len() { return }
+        if c.bad || n > 4096u64 || c.off + n * 6u64 > src.len() { return }
+        if append {
+            if cs.vis_shields.remove(dp) is .Some(sv) {
+                let i: u64 = 0u64
+                while i < n && sv.blocks.len() < 32768u64 {
+                    let dx: i32 = r_i16(src, mut c).to_i32()
+                    let dy: i32 = r_i16(src, mut c).to_i32()
+                    let dz: i32 = r_i16(src, mut c).to_i32()
+                    sv.blocks.push(pos3(dp.x + dx, dp.y + dy, dp.z + dz))
+                    i += 1u64
+                }
+                if !c.bad {
+                    cs.vis_shields.insert(dp, move sv)
+                    cs.mimics_dirty = true
+                }
+            }
+            return
+        }
         let bl: Vec<Pos3> = Vec.with_capacity<Pos3>(n)
         let i: u64 = 0u64
-        while i < n { bl.push(r_pos3(src, mut c)); i += 1u64 }
+        while i < n {
+            let dx: i32 = r_i16(src, mut c).to_i32()
+            let dy: i32 = r_i16(src, mut c).to_i32()
+            let dz: i32 = r_i16(src, mut c).to_i32()
+            bl.push(pos3(dp.x + dx, dp.y + dy, dp.z + dz))
+            i += 1u64
+        }
         if !c.bad {
-            cs.vis_shields.insert(dp, ClientShieldVis { pos: dp, rev, mimic_active: true, mimic_state_id: msid, blocks: move bl })
+            cs.vis_shields.insert(dp, ClientShieldVis {
+                pos: dp, rev, mimic_active: msid != 0u32, mimic_state_id: msid, tint_rgba: tint, blocks: move bl,
+            })
             cs.mimics_dirty = true
         }
         return
@@ -718,11 +770,12 @@ pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) n
         let of: i32 = r_i32(src, mut c)
         let an: i32 = r_i32(src, mut c)
         let fl: u8 = r_u8(src, mut c)
-        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(src, mut c)
         if !c.bad {
             cs.vis_projectors.insert(dp, ClientProjectorVis {
                 pos: dp, rev, projecting: true, scale_int: sc, offset_int: of, angle_int: an,
-                auto_rotate: (fl & 1u8) != 0u8, scanline: (fl & 2u8) != 0u8, grayscale: (fl & 8u8) != 0u8,
+                auto_rotate: (fl & 1u8) != 0u8, scanline: (fl & 2u8) != 0u8,
+                grayscale: (fl & 8u8) != 0u8, render_models: (fl & 16u8) != 0u8,
                 card: ShapeCardData.default(), voxels: move vox,
             })
         }
@@ -739,12 +792,12 @@ pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) n
         let vn: str = r_str(src, mut c, MAX_NAME_BYTES)
         let dn: str = r_str(src, mut c, MAX_NAME_BYTES)
         let bn: u64 = r_u16(src, mut c).to_u64()
-        if c.bad || bn > 2048u64 || c.off + bn * 8u64 > src.len() { return }
+        if c.bad || bn > 4096u64 || c.off + bn * 8u64 > src.len() { return }
         let bl: Vec<(u8, u8, u8, u32, u8)> = Vec.with_capacity<(u8, u8, u8, u32, u8)>(bn)
         let i: u64 = 0u64
         while i < bn {
             let rx: u8 = r_u8(src, mut c); let ry: u8 = r_u8(src, mut c); let rz: u8 = r_u8(src, mut c)
-            let col: u32 = resolve_voxel_color(mut cat, r_u32(src, mut c)); let pk: u8 = r_u8(src, mut c)
+            let col: u32 = r_u32(src, mut c); let pk: u8 = r_u8(src, mut c)
             bl.push((rx, ry, rz, col, pk))
             i += 1u64
         }
@@ -796,10 +849,10 @@ pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) n
         let sl: u16 = r_u16(src, mut c)
         let ch: u64 = r_u64(src, mut c)
         let cd: ShapeCardData = r_shape_card(src, mut c)
-        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(src, mut c)
         if c.bad || (!open_now && cs.screen_id != SCREEN_SHAPE_CARD) { return }
         cs.card_from_builder = fb; cs.screen_pos = dp; cs.screen_slot = sl; cs.card_hash = ch
-        cs.card_data = move cd; cs.gui_voxels = move vox
+        cs.card_data = move cd; cs.gui_voxels = move vox; cs.gui_voxels_rev += 1u32
         if open_now { client_open_screen(mut cs, SCREEN_SHAPE_CARD, false) }
         return
     }
@@ -875,12 +928,12 @@ pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) n
         let en: i64 = r_i64(src, mut c); let me: i64 = r_i64(src, mut c)
         let sid: i32 = r_i32(src, mut c); let dm: Pos3 = r_pos3(src, mut c); let of: Pos3 = r_pos3(src, mut c)
         let pr: i32 = r_i32(src, mut c); let st_str: str = r_str(src, mut c, 96u64)
-        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(src, mut c)
         if c.bad || (!open_now && cs.screen_id != SCREEN_SCANNER) { return }
         cs.screen_pos = dp; cs.cursor = cur
         cs.slots.clear(); cs.slots.push(s0); cs.slots.push(s1); cs.slots.push(s2); cs.slots.push(s3)
         cs.b_energy = en; cs.b_max_energy = me; cs.sc_scan_id = sid; cs.sc_dim = dm; cs.sc_offset = of
-        cs.sc_progress = pr; cs.b_error = st_str; cs.gui_voxels = move vox
+        cs.sc_progress = pr; cs.b_error = st_str; cs.gui_voxels = move vox; cs.gui_voxels_rev += 1u32
         if open_now { client_open_screen(mut cs, SCREEN_SCANNER, false) }
         return
     }
@@ -901,10 +954,10 @@ pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) n
             md[i] = ShapeModifier { op: mop, flip_y: fl, rot: rt }
             i += 1u64
         }
-        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(src, mut c)
         if c.bad || (!open_now && cs.screen_id != SCREEN_COMPOSER) { return }
         cs.screen_pos = dp; cs.cursor = cur; cs.slots = move sls
-        cs.cp_ghosts = gh; cs.cp_mods = md; cs.gui_voxels = move vox
+        cs.cp_ghosts = gh; cs.cp_mods = md; cs.gui_voxels = move vox; cs.gui_voxels_rev += 1u32
         if open_now { client_open_screen(mut cs, SCREEN_COMPOSER, false) }
         return
     }
@@ -925,13 +978,13 @@ pub fn apply_s2c_packet(mut cs: ClientState, mut cat: BlockCatalog, src: [u8]) n
             ops[i] = ProjectorSideOp { op_on: on, val_on: von, op_off: off, val_off: voff }
             i += 1u64
         }
-        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(mut cat, src, mut c)
+        let vox: Vec<(i16, i16, i16, u32)> = r_voxels(src, mut c)
         if c.bad || (!open_now && cs.screen_id != SCREEN_PROJECTOR) { return }
         cs.screen_pos = dp; cs.cursor = cur
         cs.slots.clear(); cs.slots.push(s0)
         cs.b_energy = en; cs.b_max_energy = me; cs.b_rs = rsm
         cs.pr_scale = sc; cs.pr_offset = of; cs.pr_angle = an; cs.pr_flags = fl; cs.pr_ops = ops
-        cs.gui_voxels = move vox
+        cs.gui_voxels = move vox; cs.gui_voxels_rev += 1u32
         if open_now { cs.pr_tab = 0u8; client_open_screen(mut cs, SCREEN_PROJECTOR, false) }
         return
     }
@@ -1432,6 +1485,9 @@ pub fn handle_c2s_packet(
             let b0: ShieldFilter = st.filters[idx + 1u64].clone_filter()
             st.filters[idx] = move b0
             st.filters[idx + 1u64] = move a
+        }
+        if st.composed && st.active {
+            shield_sync_policy(pos, st)
         }
         srv.world.shields.insert(pos, move st)
         srv.world.dirty = true; marrow.Save.mark_dirty()

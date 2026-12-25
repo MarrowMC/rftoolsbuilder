@@ -834,7 +834,7 @@ pub struct ProjectorState {
     pub sound: bool
     /// Render projection in grayscale.
     pub grayscale: bool
-    /// Render full `BlockState` models (awaits `GAP-BG2-03`).
+    /// Render full baked `BlockState` models via `Gpu.block_scene_draw`.
     pub render_models: bool
     /// Whether the projector is currently actively projecting.
     pub projecting: bool
@@ -1083,7 +1083,15 @@ pub struct OpenSession {
     pub cursor: SavedStack
 }
 
-/// Authoritative server-side runtime state.
+/// One deferred in-world item drop queued when `WorldWrite.drop_item_ex` fails (e.g. full command ring).
+pub struct PendingDrop {
+    /// Target block position (dropped at center `+ 0.5`).
+    pub pos: DimPos
+    /// Full saved stack (including raw `MCP1` bytes for reload-safe recovery).
+    pub stack: SavedStack
+}
+
+/// Session-only and persisted server state.
 pub struct ServerState {
     /// Active server configuration.
     pub cfg: RftbConfig
@@ -1105,6 +1113,8 @@ pub struct ServerState {
     pub support_sids: [u32; 3]
     /// Cached `invisible_mover` state ID (`0` = unresolved).
     pub inv_mover_sid: u32
+    /// Deferred in-world item drops awaiting FIFO retry on `on_server_tick` (persisted as `RFPD` v1).
+    pub pending_drops: Vec<PendingDrop>
 }
 
 /// Creates a fresh `ServerState`.
@@ -1120,6 +1130,7 @@ pub fn ServerState.new() -> ServerState {
         last_sync_tick: 0u64,
         support_sids: [0u32; 3],
         inv_mover_sid: 0u32,
+        pending_drops: Vec.new<PendingDrop>(),
     }
 }
 
@@ -1175,7 +1186,7 @@ pub struct ClientBuilderVis {
     pub line2: str
 }
 
-/// Client-side 3D visual record for a Shield Projector's mimic blocks.
+/// Client-side 3D visual record for a Shield Projector's mimic and RGB tint blocks.
 pub struct ClientShieldVis {
     /// Projector position.
     pub pos: DimPos
@@ -1183,9 +1194,11 @@ pub struct ClientShieldVis {
     pub rev: u32
     /// `true` when active in `Mimic` mode with a valid `mimic_state_id`.
     pub mimic_active: bool
-    /// Mimic `BlockState` ID.
+    /// Mimic `BlockState` ID (`0` when not mimicking).
     pub mimic_state_id: u32
-    /// Relative block coords (only populated when `mimic_active`).
+    /// Canonical `0xRRGGBBAA` block tint (`0` when untinted / white / mimicking).
+    pub tint_rgba: u32
+    /// World-space shield block coordinates.
     pub blocks: Vec<Pos3>
 }
 
@@ -1209,9 +1222,11 @@ pub struct ClientProjectorVis {
     pub scanline: bool
     /// Grayscale.
     pub grayscale: bool
+    /// Render full baked `BlockStateModel` geometry via `Gpu.block_scene_draw`.
+    pub render_models: bool
     /// Shape card snapshot.
     pub card: ShapeCardData
-    /// Compact preview voxels `(rx, ry, rz, rgba)` for scans/compositions (capped at 512).
+    /// Compact preview voxels `(rx, ry, rz, raw)` where `raw` is `state_id << 8` or literal `0xRRGGBBFF`.
     pub voxels: Vec<(i16, i16, i16, u32)>
 }
 
@@ -1239,7 +1254,7 @@ pub struct ClientMoverVis {
     pub vehicle_name: str
     /// Final destination name.
     pub dest_name: str
-    /// Compact vehicle blocks `(rx, ry, rz, rgba, panel_kind)` where `panel_kind`: `0`=normal, `1..=4`=control page, `5`=status.
+    /// Compact vehicle blocks `(rx, ry, rz, raw, panel_kind)` where `raw` is `state_id << 8` (or `0xRRGGBBFF`) and `panel_kind`: `0`=normal, `1..=4`=control page, `5`=status.
     pub blocks: Vec<(u8, u8, u8, u32, u8)>
     /// Station list for control panel text (up to 16).
     pub stations: Vec<str>
@@ -1432,20 +1447,38 @@ pub struct ClientState {
     pub prev_my: f32
     /// Whether the user is dragging inside the preview well.
     pub prev_dragging: bool
-    /// Compact preview voxels for the currently open GUI (`(rx, ry, rz, rgba)`).
+    /// Compact preview voxels for the currently open GUI (`(rx, ry, rz, raw)`).
     pub gui_voxels: Vec<(i16, i16, i16, u32)>
+    /// Monotonic counter bumped whenever `gui_voxels` is replaced.
+    pub gui_voxels_rev: u32
+    /// Last `gui_voxels_rev` inspected by the retained GUI `block_scene` uploader.
+    pub gui_scene_rev: u32
+    /// Content hash of the currently uploaded GUI `block_scene` (`0` when empty).
+    pub gui_scene_hash: u64
+    /// `true` when `SCENE_ID_GUI_PREVIEW` currently holds valid uploaded geometry.
+    pub gui_scene_ready: bool
     /// Client 3D visuals: Builders.
     pub vis_builders: Map<DimPos, ClientBuilderVis>
-    /// Client 3D visuals: Shield mimics.
+    /// Client 3D visuals: Shield mimics and RGB tints.
     pub vis_shields: Map<DimPos, ClientShieldVis>
     /// Currently applied `Gpu.set_block_mimic` positions (for clean diff/clear).
     pub applied_mimics: Map<DimPos, u32>
-    /// `true` when `applied_mimics` needs to be reconciled against `vis_shields`.
+    /// Currently applied `Gpu.set_block_tint_batch` positions (`0xRRGGBBAA`, for clean diff/clear).
+    pub applied_tints: Map<DimPos, u32>
+    /// `true` when `applied_mimics` / `applied_tints` need to be reconciled against `vis_shields`.
     pub mimics_dirty: bool
+    /// Last client dimension rendered (re-applies mimics/tints after host resets on dimension change).
+    pub last_render_dim: i32
     /// Client 3D visuals: Projectors.
     pub vis_projectors: Map<DimPos, ClientProjectorVis>
+    /// Retained `Gpu.block_scene_*` slots for active Projectors (`pos -> (scene_id, content_hash)`).
+    pub proj_scenes: Map<DimPos, (u32, u64)>
     /// Client 3D visuals: Movers.
     pub vis_movers: Map<DimPos, ClientMoverVis>
+    /// Retained `Gpu.block_scene_*` slots for active Movers (`pos -> (scene_id, content_hash)`).
+    pub mover_scenes: Map<DimPos, (u32, u64)>
+    /// `true` when all retained `block_scene` handles must be freed on the next client frame.
+    pub scenes_need_free: bool
     /// Reusable 3D render scratch.
     pub scratch: RenderScratch
 }
@@ -1534,12 +1567,21 @@ pub fn ClientState.new() -> ClientState {
         prev_my: 0.0f32,
         prev_dragging: false,
         gui_voxels: Vec.new<(i16, i16, i16, u32)>(),
+        gui_voxels_rev: 0u32,
+        gui_scene_rev: 0u32,
+        gui_scene_hash: 0u64,
+        gui_scene_ready: false,
         vis_builders: Map.new<DimPos, ClientBuilderVis>(),
         vis_shields: Map.new<DimPos, ClientShieldVis>(),
         applied_mimics: Map.new<DimPos, u32>(),
+        applied_tints: Map.new<DimPos, u32>(),
         mimics_dirty: false,
+        last_render_dim: 0i32,
         vis_projectors: Map.new<DimPos, ClientProjectorVis>(),
+        proj_scenes: Map.new<DimPos, (u32, u64)>(),
         vis_movers: Map.new<DimPos, ClientMoverVis>(),
+        mover_scenes: Map.new<DimPos, (u32, u64)>(),
+        scenes_need_free: false,
         scratch: RenderScratch.new(),
     }
 }
@@ -1557,14 +1599,22 @@ pub fn ClientState.reset_session(mut c: ClientState) {
     c.sh_filters.clear()
     c.mv_nodes.clear()
     c.gui_voxels.clear()
+    c.gui_voxels_rev += 1u32
+    c.gui_scene_hash = 0u64
+    c.gui_scene_ready = false
     c.prev_dragging = false
     c.scroll_y = 0.0f32
     c.vis_builders = Map.new<DimPos, ClientBuilderVis>()
     c.vis_shields = Map.new<DimPos, ClientShieldVis>()
     c.applied_mimics = Map.new<DimPos, u32>()
+    c.applied_tints = Map.new<DimPos, u32>()
     c.mimics_dirty = true
+    c.last_render_dim = 0i32
     c.vis_projectors = Map.new<DimPos, ClientProjectorVis>()
+    c.proj_scenes = Map.new<DimPos, (u32, u64)>()
     c.vis_movers = Map.new<DimPos, ClientMoverVis>()
+    c.mover_scenes = Map.new<DimPos, (u32, u64)>()
+    c.scenes_need_free = true
 }
 
 /// Bounded read-through cache for block-state names, IDs, base hashes, and item registry names.
@@ -1581,6 +1631,10 @@ pub struct BlockCatalog {
     pub items_seeded: bool
     /// `state_id -> representative `0xRRGGBBAA` color`.
     pub state_colors: Map<u32, u32>
+    /// Cached interned `meta_id` for `{"minecraft:enchantments":{"minecraft:fortune":3}}` (`0` = unresolved).
+    pub fortune_meta_id: u32
+    /// Cached `minecraft:white_concrete` `state_id` used to render untextured primitive shapes in `block_scene`.
+    pub preview_cube_sid: u32
 }
 
 /// Creates an empty `BlockCatalog`.
@@ -1592,6 +1646,8 @@ pub fn BlockCatalog.new() -> BlockCatalog {
         item_names: Map.new<u64, str>(),
         items_seeded: false,
         state_colors: Map.new<u32, u32>(),
+        fortune_meta_id: 0u32,
+        preview_cube_sid: 0u32,
     }
 }
 
@@ -1603,6 +1659,8 @@ pub fn BlockCatalog.clear(mut c: BlockCatalog) {
     c.item_names = Map.new<u64, str>()
     c.items_seeded = false
     c.state_colors = Map.new<u32, u32>()
+    c.fortune_meta_id = 0u32
+    c.preview_cube_sid = 0u32
 }
 
 /// Root heap-allocated mod state (stored in `std.Box<LiveState>` via `marrow.StateLease`).

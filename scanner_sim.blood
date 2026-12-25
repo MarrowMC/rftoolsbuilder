@@ -3,7 +3,7 @@ namespace rftoolsbuilder
 // Server-side simulation for Scanner (`scanner`), Composer (`composer`), and
 // Projector (`projector`), plus compact colored-voxel preview sampling shared
 // by `GuiShapeCard`, `GuiScanner`, `GuiComposer`, `GuiProjector`, and the 3D
-// `Projector` hologram renderer (textured `BlockStateModel` awaits GAP-BG2-03).
+// `Projector` hologram renderer (hologram voxels and textured `Gpu.block_scene_draw`).
 
 /// Maximum voxels allowed in one Scanner job (`64^3 = 262_144` keeps save blobs compact & fast).
 priv const MAX_SCAN_VOXELS: u64 = 262_144u64
