@@ -143,7 +143,7 @@ test "content_pack_builds_with_exact_counts" {
     assert (sh_ex.flags & content.MBLX_EMPTY_OCCLUSION) != 0u32
     assert (sh_ex.flags & content.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE) != 0u32
     assert (sh_ex.flags & content.MBLX_FORCE_SOLID_ON) != 0u32
-    assert (sh_ex.flags & content.MBLX_PROPAGATES_SKYLIGHT) == 0u32
+    assert (sh_ex.flags & content.MBLX_PROPAGATES_SKYLIGHT) != 0u32
     let .Some(im_ex) = content.find_block_extras_by_hash(raw.view_of(), rftb_hash(BLK_INVISIBLE_MOVER)) else { assert false; return }
     assert (im_ex.flags & content.MBLX_RANDOM_TICKS) != 0u32
     assert (im_ex.flags & content.MBLX_EMPTY_OCCLUSION) != 0u32
@@ -944,4 +944,110 @@ test "pending_drops_rfpd_codec_roundtrip_and_corruption" {
     let bad: Vec<u8> = raw.clone()
     bad[10u64] = bad[10u64] ^ 0x40u8
     assert decode_pending_drops(bad.view_of()).is_none()
+}
+
+test "simhost_mover_entity_set_carrier_lifecycle" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let mob: ai.EntityId = marrow.sim_add_entity(
+        sim, "minecraft:pig", 0i32,
+        marrow.Vec3d { x: 60.5f64, y: 66.0f64, z: 0.5f64 },
+        0.45f32, 0.9f32, 10.0f32,
+    )
+    let mob2: ai.EntityId = marrow.sim_add_entity(
+        sim, "minecraft:sheep", 0i32,
+        marrow.Vec3d { x: 60.5f64, y: 66.0f64, z: 0.5f64 },
+        0.45f32, 1.3f32, 8.0f32,
+    )
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 60.5f64, y: 66.0f64, z: 0.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        let srv: ServerState = ServerState.new()
+        srv.cfg.free_energy = true
+        let cat: BlockCatalog = BlockCatalog.new()
+
+        // Build a 1-block vehicle card at offset (0, 1, 0) -> block at (60, 65, 0), riders stand at y=66.0.
+        let vd: VehicleData = VehicleData.default()
+        vd.name = "Shuttle"
+        vd.palette.push("minecraft:stone")
+        vd.blocks.push(VehicleBlock { rx: 0u8, ry: 0u8, rz: 0u8, pal_idx: 0u16 })
+        let vcard: SavedStack = SavedStack { item_hash: rftb_hash(ITM_VEHICLE_CARD), count: 1u32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+        assert write_vehicle_saved(mut vcard, vd)
+
+        let m1: MoverState = MoverState.new(); m1.name = "A"; m1.slot_card = vcard.clone_stack()
+        let m2: MoverState = MoverState.new(); m2.name = "B"
+        let m3: MoverState = MoverState.new(); m3.name = "C"
+        let p1: DimPos = dpos(0i32, 60i32, 64i32, 0i32)
+        let p2: DimPos = dpos(0i32, 65i32, 64i32, 0i32)
+        let p3: DimPos = dpos(0i32, 65i32, 64i32, 5i32)
+        srv.world.movers.insert(p1, move m1)
+        srv.world.movers.insert(p2, move m2)
+        srv.world.movers.insert(p3, move m3)
+        let mc_pos: DimPos = dpos(0i32, 59i32, 64i32, 0i32)
+        srv.world.mover_ctrls.insert(mc_pos, MoverCtrlState.new())
+        assert mover_ctrl_scan(mut srv.world, mc_pos) == 3u32
+
+        // Dispatch 2-hop A -> B -> C (each hop is 5 blocks * 4 ticks/block = 20 ticks).
+        let (ok, _msg) = mover_dispatch(srv.cfg, mut srv.world, mut cat, mc_pos, "Shuttle", pos3(65i32, 64i32, 5i32), 0u64)
+        assert ok
+
+        if marrow.sim_entity_carrier(sim, mob) is .Some(c1) {
+            assert c1.dim == 0i32
+            assert c1.duration_ticks == 20u32
+            assert c1.start.x == 60.5f64 && c1.end.x == 65.5f64
+            assert c1.start.y == 66.0f64 && c1.end.y == 66.0f64
+        } else { assert false }
+
+        // Mid-hop step moves mob smoothly to midpoint (63.0, 66.0, 0.5) via host carrier.
+        let stepped: u32 = marrow.sim_step_carriers(sim, 10u64)
+        assert stepped >= 2u32
+        if marrow.WorldRead.entity_get(mob) is .Some(ei_mid) {
+            assert ei_mid.pos.x > 62.9f64 && ei_mid.pos.x < 63.1f64
+        } else { assert false }
+
+        // Simulate a player-flagged rider dismount via `mover_unmount_player` (clears carrier immediately).
+        if srv.world.movers.remove(p1) is .Some(mv1) {
+            let pid_bits: u64 = 7u64
+            let _ = marrow.WorldWrite.entity_set_carrier(
+                ai.EntityId { bits: pid_bits }, 0i32,
+                marrow.Vec3d { x: 60.5f64, y: 66.0f64, z: 0.5f64 },
+                marrow.Vec3d { x: 65.5f64, y: 66.0f64, z: 0.5f64 },
+                0u64, 20u32, 0u32,
+            )
+            mv1.grabbed.push(GrabbedEntity { entity_bits: pid_bits, is_player: true, rel_x: 0.5f64, rel_y: 2.0f64, rel_z: 0.5f64 })
+            srv.world.movers.insert(p1, move mv1)
+        }
+        mover_unmount_player(mut srv, 7u32)
+        assert marrow.sim_entity_carrier(sim, ai.EntityId { bits: 7u64 }).is_none()
+        // Mob stays carried mid-flight.
+        assert marrow.sim_entity_carrier(sim, mob).is_some()
+
+        // Complete hop 1 (A -> B): mob seamlessly receives hop 2 carrier (B -> C).
+        let _ = tick_movers(mut srv, mut cat, 20u64)
+        if marrow.sim_entity_carrier(sim, mob) is .Some(c2) {
+            assert c2.duration_ticks == 20u32
+            assert c2.start.x == 65.5f64 && c2.start.z == 0.5f64
+            assert c2.end.x == 65.5f64 && c2.end.z == 5.5f64
+        } else { assert false }
+
+        // Complete hop 2 (B -> C): carrier is cleared and mob lands cleanly at (65.5, 66.0, 5.5).
+        let _ = tick_movers(mut srv, mut cat, 40u64)
+        assert marrow.sim_entity_carrier(sim, mob).is_none()
+        assert marrow.sim_entity_carrier(sim, mob2).is_none()
+        if marrow.WorldRead.entity_get(mob) is .Some(ei_end) {
+            assert ei_end.pos.x == 65.5f64 && ei_end.pos.y == 66.0f64 && ei_end.pos.z == 5.5f64
+        } else { assert false }
+
+        // Dispatch back C -> B and clear mid-flight (simulating Mover break/stop): carrier cleared!
+        let (ok2, _m2) = mover_dispatch(srv.cfg, mut srv.world, mut cat, mc_pos, "Shuttle", pos3(65i32, 64i32, 0i32), 45u64)
+        assert ok2
+        assert marrow.sim_entity_carrier(sim, mob).is_some()
+        if srv.world.movers.remove(p3) is .Some(mv3) {
+            mover_clear_carriers(p3.dim, mut mv3)
+            assert mv3.grabbed.is_empty()
+            srv.world.movers.insert(p3, move mv3)
+        }
+        assert marrow.sim_entity_carrier(sim, mob).is_none()
+    }
+    marrow.sim_close(move sim)
 }

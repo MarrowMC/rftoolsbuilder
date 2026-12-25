@@ -400,12 +400,9 @@ priv fn sync_shield_visuals(mut cs: ClientState) needs { marrow.Gpu } {
         i += 1u64
     }
 
-    // 1. Reconcile mimics. Only call async clear_block_mimics() when want_t is also empty,
-    // because the host's queued mimic-clear packet also clears synchronous block tints.
+    // 1. Reconcile mimics (Gpu.clear_block_mimics preserves block tints as of Marrow #848).
     if want_m.is_empty() && cs.applied_mimics.is_empty() {
-        if want_t.is_empty() {
-            let _ = marrow.Gpu.clear_block_mimics()
-        }
+        let _ = marrow.Gpu.clear_block_mimics()
     } else {
         let ok: [DimPos] = cs.applied_mimics.keys_view()
         i = 0u64

@@ -3,9 +3,9 @@
 Mod {
     id: "rftoolsbuilder"
     name: "RFTools Builder (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     side: .Both
-    sdk: "^0.3.8"
+    sdk: "^0.3.9"
     mc: ["26.4.1"]
     license: "MIT"
     description: "The Builder, Shape Cards, Space Chambers, Shield Projectors, Scanner, Composer, Projector, and Mover vehicle system. Unofficial Marrow port of McJtyMods/RFToolsBuilder (26.3-10.0.4)."

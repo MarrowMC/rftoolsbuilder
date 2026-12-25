@@ -8,9 +8,9 @@ This port is not made by, endorsed by, or affiliated with McJty or McJtyMods. Fu
 
 ## Status & Compatibility
 
-- **Release:** `v0.0.1` (pre-release), **90/90** rows `done` in [PARITY.md](PARITY.md).
+- **Release:** `v0.0.2` (pre-release), **90/90** rows `done` in [PARITY.md](PARITY.md).
 - **Minecraft:** `26.4.1` (unmodified vanilla, standalone Marrow, no Forge/NeoForge/Fabric/Quilt).
-- **Marrow SDK:** `v0.3.9+` (`snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`, `sdk: "^0.3.8"` in `marrow.blood`, `include_c_tags: true`).
+- **Marrow SDK:** `v0.3.10+` (`SDK_SCHEMA_HASH = 0x1E714BF64720FB9E`, `sdk: "^0.3.9"` in `marrow.blood`, `include_c_tags: true`).
 - **Changelog:** See [CHANGELOG.md](CHANGELOG.md).
 
 ## Included Modules
@@ -23,7 +23,7 @@ This port is not made by, endorsed by, or affiliated with McJty or McJtyMods. Fu
   - `Collect` (items plus XP converted into Bottles o' Enchanting at 7 XP per bottle with exact remainder tracking).
 - **Shield Projectors:** Tiers 1 to 4 (`256` / `1,024` / `4,096` / `32,768` blocks), 4 colored Shield Template blocks, `shielding_{solid,translucent,cutout}`, Shape Card shields, disjoint Smart Wrench sections, `MIMIC` camouflage (with imitated outline/collision shapes), `Invisible` mode (empty outline), batched 24-bit RGB `shieldColor` tinting, seamless same-neighbor face culling, `Dark` (`blockLight`) light dampening, ordered per-entity selective collision (all, hostile, passive, player, named player, items/non-living), and `Generic` or `Player`-attributed contact damage (including offline synthetic-player XP/drops and Dimensional Shard Looting III hits).
 - **Scanner, Composer & Projector:** Incremental RLE world scanning, 9-slot boolean shape composition (`+`, `-`, `^`, flip Y, rotate X/Y/Z, ghost materials), interactive depth-buffered 3D `Ui.block_scene` previews in GUIs, and rotating/scaled 3D projection in both classic translucent hologram mode and full baked `BlockStateModel` (`3D`) mode with grayscale and animated scanline, plus 4-side redstone opcodes.
-- **Mover Vehicles:** `vehicle_builder` (up to `16x16x16` with authoritative `BlockState` rotation), `vehicle_card`, `mover`, `mover_controller` (6-axis scan up to 128 blocks + BFS multi-hop routing), `mover_control` (pages 1 to 4), `mover_status`, `vehicle_control_module`, `vehicle_status_module`, full baked `BlockStateModel` parked and `partial_tick`-interpolated moving vehicles, per-block imitated `invisible_mover` shapes, rider carry with platform-matched velocity, looping `mover_loop` audio, and `\` unmount keybind.
+- **Mover Vehicles:** `vehicle_builder` (up to `16x16x16` with authoritative `BlockState` rotation), `vehicle_card`, `mover`, `mover_controller` (6-axis scan up to 128 blocks + BFS multi-hop routing), `mover_control` (pages 1 to 4), `mover_status`, `vehicle_control_module`, `vehicle_status_module`, full baked `BlockStateModel` parked and `partial_tick`-interpolated moving vehicles, per-block imitated `invisible_mover` shapes, smooth sub-tick server-authoritative rider carry (`WorldWrite.entity_set_carrier`), looping `mover_loop` audio, and `\` unmount keybind.
 
 ## Standalone `RFToolsBase` Companion Items
 
@@ -43,7 +43,7 @@ All powered machines accept FE over Marrow `PortBus` (`PORT_DOMAIN_ENERGY`), and
 
 - Optional external integrations (`Patchouli` guidebook and `RFToolsUtility` screen blocks) are excluded; `vehicle_control_module` and `vehicle_status_module` provide standalone handheld GUIs instead.
 - All 14 in-game screens are clean-room native Minecraft dark-slate 9-slice UIs built with `kit_vanilla`.
-- `shielding_*` omits `MBLX_PROPAGATES_SKYLIGHT` so `Dark` (`opaque=true`) blocks both sky and block light (dampening `15`).
+- `shielding_*` combines `MBLX_PROPAGATES_SKYLIGHT` and `MBLX_LIGHT_DAMPEN_WHEN_ACTIVE` so `Dark:OFF` (`opaque=false`) passes full skylight and `Dark:ON` (`opaque=true`) blocks both sky and block light (dampening `15`).
 
 ## License
 

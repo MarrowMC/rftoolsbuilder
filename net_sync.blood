@@ -1080,6 +1080,7 @@ pub fn handle_c2s_packet(
         return
     }
     if op == C2S_UNMOUNT {
+        mover_unmount_player(mut srv, pid)
         let _ = srv.want_unmount.insert(pid)
         return
     }

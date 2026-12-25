@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- Upgraded Mover rider carry to server-authoritative `WorldWrite.entity_set_carrier` (Marrow `v0.3.10+`, `SDK_SCHEMA_HASH` `0x1E714BF64720FB9E`) for smooth sub-tick `partial_tick` riding with zero gravity bob or rubber-banding, and adopted the `MarrowMC/marrow` `#842` and `#848` shield lighting and tint fixes.
+
+### Mover Vehicles
+
+#### Improvements
+
+- Replaced per-tick `entity_set_pose` / `entity_set_velocity` mid-flight rider stepping with `WorldWrite.entity_set_carrier` (`start_tick = 0`, immediate `Level.getGameTime()` start, zero `InputWrite` capability required), resolving `MarrowMC/marrow#833` (`#878`).
+- Cleared active entity carriers immediately on `\` unmount (`C2S_UNMOUNT`), player disconnect (`on_player_leave`), rider despawn, Mover break/dismantle, hop arrival, and mid-flight destination rollback, with exact landing placement and seamless multi-hop handoff (plus automatic host cleanup on unload/reload/stop).
+
+### Shield Projectors
+
+#### Improvements
+
+- Re-enabled `MBLX_PROPAGATES_SKYLIGHT` alongside `MBLX_LIGHT_DAMPEN_WHEN_ACTIVE` on `shielding_{solid,translucent,cutout}` so `Dark:OFF` (`opaque=false`) propagates full skylight with zero loss while `Dark:ON` (`opaque=true`) blocks both sky and block light (dampening `15`), resolving `MarrowMC/marrow#832` (`#842`).
+- Removed the conditional skip around `Gpu.clear_block_mimics()` in `render.blood` now that clearing block mimics preserves active `Gpu.set_block_tint_batch` tints, resolving `MarrowMC/marrow#839` (`#848`).
+
 ## 2026-12-26 v0.0.1
 
 ### Highlights
