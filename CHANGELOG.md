@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-28 v0.0.3
+
+### Highlights
+
+- The Builder moves the right amount of fluid into and out of tanks of other mods. Before, it was off by a factor of 81. ([#7](https://github.com/MarrowMC/rftoolsbuilder/pull/7))
+- Pipes of other mods can fill and empty Composers. ([#7](https://github.com/MarrowMC/rftoolsbuilder/pull/7))
+- The Builder accepts energy from mods that use the common energy type of Marrow. ([#7](https://github.com/MarrowMC/rftoolsbuilder/pull/7))
+
+**Full Changelog**: https://github.com/MarrowMC/rftoolsbuilder/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights
