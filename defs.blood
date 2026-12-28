@@ -192,7 +192,7 @@ pub const MAX_INFUSE: i32 = 256i32
 /// Default shield RGB color (`0x96FFC8`, matching upstream `ShieldData.DEFAULT`).
 pub const DEFAULT_SHIELD_COLOR: u32 = 0x96FFC8u32
 /// Canonical FE resource hash used on `PORT_DOMAIN_ENERGY`.
-pub const ENERGY_FE_ID: str = "marrow:fe"
+pub const ENERGY_FE_ID: str = "marrow:energy"
 
 // --- Local screen IDs (0x5240..0x524F, 'R@'..) ---
 
