@@ -563,7 +563,7 @@ test "simhost_builder_build_void_quarry_pump_liquid_and_support" {
         assert marrow.WorldWrite.port_extract(0i32, 0i32, 65i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:diamond"), 0u32, 64i64, false) == 1i64
 
         // 4. Pump & Liquid card with PortBus fluid tank below Builder (vanilla water + modded fluid!).
-        assert marrow.WorldWrite.port_register(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 4000i64)
+        assert marrow.WorldWrite.port_register(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 4000i64 * resource.FLUID_UNITS_PER_MB)
         marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, T_WATER)
         let pcd: ShapeCardData = ShapeCardData.default()
         pcd.shape = .Box; pcd.solid = true; pcd.dim = pos3(1i32, 1i32, 1i32); pcd.offset = pos3(5i32, 0i32, 0i32)
@@ -590,11 +590,12 @@ test "simhost_builder_build_void_quarry_pump_liquid_and_support" {
         // Unplaceable unknown fluid stays untouched in the tank (zero void!).
         marrow.WorldWrite.set_block(0i32, 5i32, 64i32, 0i32, T_AIR)
         let h_unk: u64 = id_hash("testmod:gas_only")
-        assert marrow.WorldWrite.port_insert(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, h_unk, 0u32, 1000i64, false) == 1000i64
+        let bucket_u: i64 = 1000i64 * resource.FLUID_UNITS_PER_MB
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, h_unk, 0u32, bucket_u, false) == bucket_u
         builder_restart(srv.cfg, srv.world.chambers, bpos, mut bs)
         let _ = tick_builder(srv.cfg, srv.world.chambers, srv.world.scans, mut cat, bpos, mut bs)
         assert marrow.WorldRead.get_block(0i32, 5i32, 64i32, 0i32) == T_AIR
-        assert marrow.WorldWrite.port_extract(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, h_unk, 0u32, 1000i64, false) == 1000i64
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, h_unk, 0u32, bucket_u, false) == bucket_u
     }
     marrow.sim_close(move sim)
 }
@@ -1049,5 +1050,103 @@ test "simhost_mover_entity_set_carrier_lifecycle" {
         }
         assert marrow.sim_entity_carrier(sim, mob).is_none()
     }
+    marrow.sim_close(move sim)
+}
+
+priv fn rf_t_pio_req(op: u8, dp: DimPos, domain: u64, rh: u64, meta: u32, slot: u32, amt: i64) -> marrow.PortIoRequest {
+    let r: marrow.PortIoRequest = marrow.port_io_request_empty()
+    r.op = op
+    r.face = prim.FACE_NONE
+    r.query_face = prim.FACE_NONE
+    r.dim = dp.dim; r.x = dp.x; r.y = dp.y; r.z = dp.z
+    r.domain = domain
+    r.resource_hash = rh
+    r.meta_id = meta
+    r.slot_start = slot
+    r.amount = amt
+    r
+}
+
+test "issue_6_portbus_fluid_units_and_on_port_io" {
+    let u: i64 = resource.FLUID_UNITS_PER_MB
+    assert u == 81i64
+    assert pb_mb_to_units_exact(1000i64) == .Some(81_000i64)
+    assert pb_mb_to_units_exact(0i64) is .None
+    assert pb_mb_to_units_exact(std.i64.MAX) is .None
+
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let water: u64 = id_hash("minecraft:water")
+    let bpos: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+    let cpos: DimPos = dpos(0i32, 2i32, 64i32, 0i32)
+
+    provide { marrow.SimHost(sim) } {
+        // 1. Fluid helpers use 81,000 units/bucket and preserve fractional < 81 remainders.
+        assert marrow.WorldWrite.port_register(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 81_050i64)
+        assert !insert_fluid_above_below(bpos, water, std.i64.MAX)
+        assert insert_fluid_above_below(bpos, water, 1000i64)
+        let pg: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty()]
+        assert marrow.WorldRead.port_slots_query(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, 0u32, mut pg) == 1u32
+        assert pg[0u64].amount == 81_000i64
+        // Add 50 droplets (81,050 total); extracting 1000 mB leaves 50 droplets untouched.
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 50i64, false) == 50i64
+        assert peek_fluid_above_below(bpos, 1000i64) == .Some(water)
+        assert extract_fluid_above_below(bpos, 1000i64) == .Some(water)
+        let _ = marrow.WorldRead.port_slots_query(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, 0u32, mut pg)
+        assert pg[0u64].amount == 50i64
+        // 80,999 droplets (< 1000 mB) cannot satisfy a 1000 mB peek/extract.
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 80_949i64, false) == 80_949i64
+        assert peek_fluid_above_below(bpos, 1000i64) is .None
+        assert !extract_exact_fluid_above_below(bpos, water, 1000i64)
+        let _ = marrow.WorldRead.port_slots_query(0i32, 0i32, 63i32, 0i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, 0u32, mut pg)
+        assert pg[0u64].amount == 80_999i64
+
+        // 2. Initialize LiveState with a Builder and a Composer for on_port_io().
+        on_init()
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        sl[0u64].server.world.builders.insert(bpos, BuilderState.new())
+        sl[0u64].server.world.composers.insert(cpos, ComposerState.new())
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+
+    // Energy QUERY returns canonical marrow:energy and PORT_FLAG_DYNAMIC.
+    marrow.sim_set_port_io_request(sim, .Some(rf_t_pio_req(marrow.PORT_IO_OP_QUERY, bpos, marrow.PORT_DOMAIN_ENERGY, 0u64, 0u32, 0u32, 4i64)))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(eqr) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert eqr.amount_or_total == 1i64 && eqr.slots.len() == 1u64
+    assert eqr.slots[0u64].resource_hash == marrow.channel_hash("marrow:energy")
+    assert (eqr.slots[0u64].flags & marrow.PORT_FLAG_DYNAMIC) != 0u32
+
+    // Composer QUERY exposes 10 slots (slot_out + 9 cards) with PORT_FLAG_DYNAMIC | PORT_FLAG_FILTERED.
+    marrow.sim_set_port_io_request(sim, .Some(rf_t_pio_req(marrow.PORT_IO_OP_QUERY, cpos, marrow.PORT_DOMAIN_ITEM, 0u64, 0u32, 0u32, 16i64)))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(cqr) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert cqr.amount_or_total == 10i64 && cqr.slots.len() == 10u64
+    assert (cqr.slots[0u64].flags & (marrow.PORT_FLAG_DYNAMIC | marrow.PORT_FLAG_FILTERED)) == (marrow.PORT_FLAG_DYNAMIC | marrow.PORT_FLAG_FILTERED)
+
+    // Composer INSERT rejects META_ID_INVALID and non-shape-card, accepts shape card into slot 1, and EXTRACTs it back.
+    let card_h: u64 = rftb_hash(ITM_SHAPE_DEF)
+    marrow.sim_set_port_io_request(sim, .Some(rf_t_pio_req(marrow.PORT_IO_OP_INSERT, cpos, marrow.PORT_DOMAIN_ITEM, card_h, marrow.META_ID_INVALID, 1u32, 1i64)))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(bad_m) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert bad_m.amount_or_total == 0i64
+
+    marrow.sim_set_port_io_request(sim, .Some(rf_t_pio_req(marrow.PORT_IO_OP_INSERT, cpos, marrow.PORT_DOMAIN_ITEM, id_hash("minecraft:stone"), 0u32, 1u32, 1i64)))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(bad_i) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert bad_i.amount_or_total == 0i64
+
+    marrow.sim_set_port_io_request(sim, .Some(rf_t_pio_req(marrow.PORT_IO_OP_INSERT, cpos, marrow.PORT_DOMAIN_ITEM, card_h, 0u32, 1u32, 1i64)))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(ok_i) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert ok_i.amount_or_total == 1i64
+
+    marrow.sim_set_port_io_request(sim, .Some(rf_t_pio_req(marrow.PORT_IO_OP_EXTRACT, cpos, marrow.PORT_DOMAIN_ITEM, card_h, 0u32, 1u32, 1i64)))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(ok_e) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert ok_e.amount_or_total == 1i64
+
+    provide { marrow.SimHost(sim) } { on_shutdown() }
     marrow.sim_close(move sim)
 }

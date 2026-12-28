@@ -867,10 +867,20 @@ pub fn take_placeable_above_below(
     take_placeable_at(mut cat, dn, 1u8, want_item_hash, has_filter, filter)
 }
 
-/// Inserts `1000` mB of `fluid_hash` atomically into a `PortBus` fluid tank above or below `builder_pos`.
-/// Returns `true` only if the full `1000` mB was accepted (simulate-then-commit, zero fluid loss!).
+/// Converts an exact millibucket (mB) count to canonical `PORT_DOMAIN_FLUID` units (`81`/mB),
+/// returning `.None` on non-positive input or `i64` overflow so atomic transfers fail closed.
+@budget(max_heap_allocs: 0)
+priv fn pb_mb_to_units_exact(amount_mb: i64) -> Option<i64> {
+    if amount_mb <= 0i64 { return .None }
+    let u: i64 = resource.FLUID_UNITS_PER_MB
+    if amount_mb > std.i64.MAX / u { .None } else { .Some(amount_mb * u) }
+}
+
+/// Inserts `amount_mb` mB of `fluid_hash` atomically into a `PortBus` fluid tank above or below `builder_pos`
+/// (converted to `81` units/mB). Returns `true` only if the full amount was accepted (simulate-then-commit).
 pub fn insert_fluid_above_below(builder_pos: DimPos, fluid_hash: u64, amount_mb: i64) -> bool needs { marrow.WorldWrite } {
-    if fluid_hash == 0u64 || amount_mb <= 0i64 { return false }
+    if fluid_hash == 0u64 { return false }
+    let .Some(units) = pb_mb_to_units_exact(amount_mb) else { return false }
     let dirs: [(i32, u8); 2] = [(1i32, 0u8), (-1i32, 1u8)]
     let i: u64 = 0u64
     while i < 2u64 {
@@ -880,10 +890,10 @@ pub fn insert_fluid_above_below(builder_pos: DimPos, fluid_hash: u64, amount_mb:
         let j: u64 = 0u64
         while j < 2u64 {
             let f: u8 = faces[j]
-            let sim: i64 = marrow.WorldWrite.port_insert(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount_mb, true)
-            if sim >= amount_mb {
-                let got: i64 = marrow.WorldWrite.port_insert(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount_mb, false)
-                if got >= amount_mb { return true }
+            let sim: i64 = marrow.WorldWrite.port_insert(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, units, true)
+            if sim >= units {
+                let got: i64 = marrow.WorldWrite.port_insert(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, units, false)
+                if got >= units { return true }
             }
             j += 1u64
         }
@@ -894,7 +904,7 @@ pub fn insert_fluid_above_below(builder_pos: DimPos, fluid_hash: u64, amount_mb:
 
 /// Returns the first `fluid_hash` with at least `amount_mb` available (simulated) in a tank above or below `builder_pos`.
 pub fn peek_fluid_above_below(builder_pos: DimPos, amount_mb: i64) -> Option<u64> needs { marrow.WorldRead, marrow.WorldWrite } {
-    if amount_mb <= 0i64 { return .None }
+    let .Some(units) = pb_mb_to_units_exact(amount_mb) else { return .None }
     let dirs: [(i32, u8); 2] = [(1i32, 0u8), (-1i32, 1u8)]
     let page: [marrow.PortSlotView; 16] = [marrow.PortSlotView {
         resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32,
@@ -912,9 +922,9 @@ pub fn peek_fluid_above_below(builder_pos: DimPos, amount_mb: i64) -> Option<u64
             let k: u64 = 0u64
             while k < lim {
                 let fh: u64 = page[k].resource_hash
-                if fh != 0u64 && page[k].amount >= amount_mb {
-                    let sim: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fh, 0u32, amount_mb, true)
-                    if sim >= amount_mb { return .Some(fh) }
+                if fh != 0u64 && page[k].amount >= units {
+                    let sim: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fh, 0u32, units, true)
+                    if sim >= units { return .Some(fh) }
                 }
                 k += 1u64
             }
@@ -927,7 +937,8 @@ pub fn peek_fluid_above_below(builder_pos: DimPos, amount_mb: i64) -> Option<u64
 
 /// Extracts exactly `amount_mb` of `fluid_hash` from a PortBus fluid tank above or below `builder_pos`.
 pub fn extract_exact_fluid_above_below(builder_pos: DimPos, fluid_hash: u64, amount_mb: i64) -> bool needs { marrow.WorldWrite } {
-    if fluid_hash == 0u64 || amount_mb <= 0i64 { return false }
+    if fluid_hash == 0u64 { return false }
+    let .Some(units) = pb_mb_to_units_exact(amount_mb) else { return false }
     let dirs: [(i32, u8); 2] = [(1i32, 0u8), (-1i32, 1u8)]
     let i: u64 = 0u64
     while i < 2u64 {
@@ -937,10 +948,10 @@ pub fn extract_exact_fluid_above_below(builder_pos: DimPos, fluid_hash: u64, amo
         let j: u64 = 0u64
         while j < 2u64 {
             let f: u8 = faces[j]
-            let sim: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount_mb, true)
-            if sim >= amount_mb {
-                let got: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, amount_mb, false)
-                if got >= amount_mb { return true }
+            let sim: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, units, true)
+            if sim >= units {
+                let got: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, fluid_hash, 0u32, units, false)
+                if got >= units { return true }
             }
             j += 1u64
         }
@@ -951,7 +962,7 @@ pub fn extract_exact_fluid_above_below(builder_pos: DimPos, fluid_hash: u64, amo
 
 /// Extracts `amount_mb` of the first available fluid from a PortBus tank above or below `builder_pos`.
 pub fn extract_fluid_above_below(builder_pos: DimPos, amount_mb: i64) -> Option<u64> needs { marrow.WorldRead, marrow.WorldWrite } {
-    if amount_mb <= 0i64 { return .None }
+    let .Some(units) = pb_mb_to_units_exact(amount_mb) else { return .None }
     let dirs: [(i32, u8); 2] = [(1i32, 0u8), (-1i32, 1u8)]
     let page: [marrow.PortSlotView; 16] = [marrow.PortSlotView {
         resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32,
@@ -970,11 +981,11 @@ pub fn extract_fluid_above_below(builder_pos: DimPos, amount_mb: i64) -> Option<
             while k < lim {
                 let sv: marrow.PortSlotView = page[k]
                 k += 1u64
-                if sv.resource_hash != 0u64 && sv.amount >= amount_mb {
-                    let sim: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, amount_mb, true)
-                    if sim >= amount_mb {
-                        let got: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, amount_mb, false)
-                        if got >= amount_mb { return .Some(sv.resource_hash) }
+                if sv.resource_hash != 0u64 && sv.amount >= units {
+                    let sim: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, units, true)
+                    if sim >= units {
+                        let got: i64 = marrow.WorldWrite.port_extract(p.dim, p.x, p.y, p.z, f, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, units, false)
+                        if got >= units { return .Some(sv.resource_hash) }
                     }
                 }
             }

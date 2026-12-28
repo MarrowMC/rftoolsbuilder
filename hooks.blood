@@ -1171,13 +1171,14 @@ priv fn port_io_slots(req: marrow.PortIoRequest, screen_id: u16, mut slots: Vec<
             slots[idx.to_u64()] = move s
             let cap: i64 = if sn.item_hash != 0u64 { max_stack_for(sn.item_hash, sn.meta_id).to_i64() } else { 64i64 }
             views.push(marrow.PortSlotView {
-                resource_hash: sn.item_hash, amount: sn.count.to_i64(), capacity: cap, meta_id: sn.meta_id, flags: marrow.PORT_FLAG_FILTERED,
+                resource_hash: sn.item_hash, amount: sn.count.to_i64(), capacity: cap, meta_id: sn.meta_id, flags: marrow.PORT_FLAG_DYNAMIC | marrow.PORT_FLAG_FILTERED,
             })
             idx += 1u32
         }
         return (true, false, total.to_i64(), views)
     }
-    if req.amount <= 0i64 { return (false, false, 0i64, views) }
+    if req.amount <= 0i64 || req.meta_id == marrow.META_ID_INVALID { return (false, false, 0i64, views) }
+    if req.op == marrow.PORT_IO_OP_INSERT && req.resource_hash == 0u64 { return (false, false, 0i64, views) }
     let want: u32 = clamp_i64(req.amount, 1i64, 64i64).to_u32()
     let moved: u32 = 0u32
     let changed: bool = false
@@ -1266,7 +1267,7 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
         marrow.state_release<std.Box<LiveState>>(move lease)
         if is_q && found {
             let v: [marrow.PortSlotView; 1] = [marrow.PortSlotView {
-                resource_hash: id_hash(ENERGY_FE_ID), amount: cur_e, capacity: cap_e, meta_id: 0u32, flags: 0u32,
+                resource_hash: marrow.channel_hash(ENERGY_FE_ID), amount: cur_e, capacity: cap_e, meta_id: 0u32, flags: marrow.PORT_FLAG_DYNAMIC,
             }]
             let _ = marrow.port_io_reply_slots(1u32, v)
         } else {
@@ -1306,6 +1307,21 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
             is_q = q; chg = c; val = v; views = move vw
             if c { st.slot_in = ms[0u64].clone_stack(); st.slot_out = ms[1u64].clone_stack(); st.slot_filter = ms[2u64].clone_stack(); st.slot_modifier = ms[3u64].clone_stack() }
             sl[0u64].server.world.scanners.insert(dp, move st)
+        } else if sl[0u64].server.world.composers.remove(dp) is .Some(st) {
+            let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(10u64)
+            ms.push(st.slot_out.clone_stack())
+            let ci: u64 = 0u64
+            while ci < COMPOSER_SLOTS { ms.push(st.cards[ci].clone_stack()); ci += 1u64 }
+            let (q, c, v, vw) = port_io_slots(req, SCREEN_COMPOSER, mut ms)
+            is_q = q; chg = c; val = v; views = move vw
+            if c {
+                st.slot_out = ms[0u64].clone_stack()
+                ci = 0u64
+                while ci < COMPOSER_SLOTS { st.cards[ci] = ms[ci + 1u64].clone_stack(); ci += 1u64 }
+                st.dirty = true
+                let _ = composer_flush(mut st)
+            }
+            sl[0u64].server.world.composers.insert(dp, move st)
         } else if sl[0u64].server.world.projectors.remove(dp) is .Some(st) {
             let ms: Vec<SavedStack> = Vec.with_capacity<SavedStack>(1u64)
             ms.push(st.slot_card.clone_stack())
