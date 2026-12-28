@@ -8,7 +8,7 @@ This port is not made by, endorsed by, or affiliated with McJty or McJtyMods. Fu
 
 ## Status & Compatibility
 
-- **Release:** `v0.0.2` (pre-release), **90/90** rows `done` in [PARITY.md](PARITY.md).
+- **Release:** `v0.0.3` (pre-release), **90/90** rows `done` in [PARITY.md](PARITY.md).
 - **Minecraft:** `26.4.1` (unmodified vanilla, standalone Marrow, no Forge/NeoForge/Fabric/Quilt).
 - **Marrow SDK:** `v0.3.10+` (`SDK_SCHEMA_HASH = 0x1E714BF64720FB9E`, `sdk: "^0.3.9"` in `marrow.blood`, `include_c_tags: true`).
 - **Changelog:** See [CHANGELOG.md](CHANGELOG.md).
