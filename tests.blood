@@ -602,6 +602,7 @@ test "simhost_builder_build_void_quarry_pump_liquid_and_support" {
 
 test "simhost_space_chamber_move_swap_back_and_shield_scanner_mover" {
     let sim = marrow.sim_new()
+    marrow.sim_set_chunks_loaded(sim, 0i32, -1i32, -1i32, 5i32, 5i32, true)
     t_setup_sim(sim)
     provide { marrow.SimHost(sim) } {
         let srv: ServerState = ServerState.new()
@@ -771,6 +772,7 @@ test "simhost_be_nbt_rotation_crossdim_shield_policy_damage_and_scenes" {
     assert unpack_voxel_sid(0x5CC8_FFFFu32) == 0u32
 
     let sim = marrow.sim_new()
+    marrow.sim_set_chunks_loaded(sim, 0i32, -1i32, -1i32, 5i32, 5i32, true)
     t_setup_sim(sim)
     let nbt_a: [u8; 5] = [10u8, 0u8, 0u8, 42u8, 0u8]
     let nbt_b: [u8; 5] = [10u8, 0u8, 0u8, 99u8, 0u8]
