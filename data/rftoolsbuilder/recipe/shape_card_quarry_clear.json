@@ -1,4 +1,18 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_quarry_clear"
+  "id": "rftoolsbuilder:shape_card_quarry_clear",
+  "category": "misc",
+  "pattern": [
+    "GGG",
+    "GMG",
+    "GGG"
+  ],
+  "key": {
+    "G": "#c:glass_blocks",
+    "M": "rftoolsbuilder:shape_card_quarry"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_quarry_clear",
+    "count": 1
+  }
 }

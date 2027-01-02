@@ -1,4 +1,18 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_quarry_clear_fortune"
+  "id": "rftoolsbuilder:shape_card_quarry_clear_fortune",
+  "category": "misc",
+  "pattern": [
+    "GGG",
+    "GMG",
+    "GGG"
+  ],
+  "key": {
+    "G": "#c:glass_blocks",
+    "M": "rftoolsbuilder:shape_card_quarry_fortune"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_quarry_clear_fortune",
+    "count": 1
+  }
 }

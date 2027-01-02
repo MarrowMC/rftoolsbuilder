@@ -1,4 +1,21 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_liquid"
+  "id": "rftoolsbuilder:shape_card_liquid",
+  "category": "misc",
+  "pattern": [
+    "rWr",
+    "iMi",
+    "rLr"
+  ],
+  "key": {
+    "r": "minecraft:redstone",
+    "W": "minecraft:water_bucket",
+    "L": "minecraft:lava_bucket",
+    "i": "#c:ingots/iron",
+    "M": "rftoolsbuilder:shape_card_def"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_liquid",
+    "count": 1
+  }
 }

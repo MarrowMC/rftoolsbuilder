@@ -1,4 +1,21 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_quarry"
+  "id": "rftoolsbuilder:shape_card_quarry",
+  "category": "misc",
+  "pattern": [
+    "rPr",
+    "iMi",
+    "rSr"
+  ],
+  "key": {
+    "r": "minecraft:redstone",
+    "P": "minecraft:diamond_pickaxe",
+    "S": "minecraft:diamond_shovel",
+    "i": "#c:ingots/iron",
+    "M": "rftoolsbuilder:shape_card_def"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_quarry",
+    "count": 1
+  }
 }

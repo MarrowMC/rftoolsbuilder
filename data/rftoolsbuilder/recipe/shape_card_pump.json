@@ -1,4 +1,21 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_pump"
+  "id": "rftoolsbuilder:shape_card_pump",
+  "category": "misc",
+  "pattern": [
+    "rWr",
+    "bMb",
+    "rLr"
+  ],
+  "key": {
+    "r": "minecraft:redstone",
+    "W": "minecraft:water_bucket",
+    "L": "minecraft:lava_bucket",
+    "b": "minecraft:bucket",
+    "M": "rftoolsbuilder:shape_card_def"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_pump",
+    "count": 1
+  }
 }

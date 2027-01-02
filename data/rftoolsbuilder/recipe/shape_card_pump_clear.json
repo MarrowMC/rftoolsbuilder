@@ -1,4 +1,18 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_pump_clear"
+  "id": "rftoolsbuilder:shape_card_pump_clear",
+  "category": "misc",
+  "pattern": [
+    "GGG",
+    "GMG",
+    "GGG"
+  ],
+  "key": {
+    "G": "#c:glass_blocks",
+    "M": "rftoolsbuilder:shape_card_pump"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_pump_clear",
+    "count": 1
+  }
 }

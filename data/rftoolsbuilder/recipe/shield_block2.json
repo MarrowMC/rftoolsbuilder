@@ -1,4 +1,19 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shield_block2"
+  "id": "rftoolsbuilder:shield_block2",
+  "category": "misc",
+  "pattern": [
+    "ROR",
+    "OMO",
+    "ROR"
+  ],
+  "key": {
+    "R": "minecraft:redstone_block",
+    "O": "minecraft:obsidian",
+    "M": "rftoolsbuilder:shield_block1"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shield_block2",
+    "count": 1
+  }
 }
