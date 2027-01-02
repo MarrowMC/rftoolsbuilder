@@ -1,4 +1,18 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_quarry_dirt"
+  "id": "rftoolsbuilder:shape_card_quarry_dirt",
+  "category": "misc",
+  "pattern": [
+    "DDD",
+    "DMD",
+    "DDD"
+  ],
+  "key": {
+    "D": "minecraft:dirt",
+    "M": "rftoolsbuilder:shape_card_quarry_clear"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_quarry",
+    "count": 1
+  }
 }

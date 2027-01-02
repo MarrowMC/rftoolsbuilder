@@ -1,4 +1,20 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_quarry_silk"
+  "id": "rftoolsbuilder:shape_card_quarry_silk",
+  "category": "misc",
+  "pattern": [
+    "sns",
+    "dMd",
+    "sds"
+  ],
+  "key": {
+    "s": "#rftoolsbuilder:dimensional_shards",
+    "n": "minecraft:nether_star",
+    "d": "minecraft:diamond",
+    "M": "rftoolsbuilder:shape_card_quarry"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_quarry_silk",
+    "count": 1
+  }
 }

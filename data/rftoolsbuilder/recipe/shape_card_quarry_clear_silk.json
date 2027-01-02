@@ -1,4 +1,18 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_quarry_clear_silk"
+  "id": "rftoolsbuilder:shape_card_quarry_clear_silk",
+  "category": "misc",
+  "pattern": [
+    "GGG",
+    "GMG",
+    "GGG"
+  ],
+  "key": {
+    "G": "#c:glass_blocks",
+    "M": "rftoolsbuilder:shape_card_quarry_silk"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_quarry_clear_silk",
+    "count": 1
+  }
 }

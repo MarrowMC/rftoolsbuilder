@@ -1,4 +1,19 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_void"
+  "id": "rftoolsbuilder:shape_card_void",
+  "category": "misc",
+  "pattern": [
+    "xOx",
+    "OMO",
+    "xOx"
+  ],
+  "key": {
+    "x": "#c:dyes/black",
+    "O": "minecraft:obsidian",
+    "M": "rftoolsbuilder:shape_card_def"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_void",
+    "count": 1
+  }
 }

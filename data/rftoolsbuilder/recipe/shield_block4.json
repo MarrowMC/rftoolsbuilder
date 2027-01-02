@@ -1,4 +1,20 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shield_block4"
+  "id": "rftoolsbuilder:shield_block4",
+  "category": "misc",
+  "pattern": [
+    "nOs",
+    "OMO",
+    "sOn"
+  ],
+  "key": {
+    "n": "minecraft:nether_star",
+    "s": "#rftoolsbuilder:dimensional_shards",
+    "O": "minecraft:obsidian",
+    "M": "rftoolsbuilder:shield_block3"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shield_block4",
+    "count": 1
+  }
 }

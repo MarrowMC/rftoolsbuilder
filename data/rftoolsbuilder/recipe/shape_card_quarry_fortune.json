@@ -1,4 +1,22 @@
 {
   "type": "marrow:custom_crafting",
-  "id": "rftoolsbuilder:shape_card_quarry_fortune"
+  "id": "rftoolsbuilder:shape_card_quarry_fortune",
+  "category": "misc",
+  "pattern": [
+    "sns",
+    "eMd",
+    "srs"
+  ],
+  "key": {
+    "s": "#rftoolsbuilder:dimensional_shards",
+    "n": "minecraft:ghast_tear",
+    "e": "minecraft:emerald",
+    "d": "minecraft:diamond",
+    "r": "minecraft:redstone",
+    "M": "rftoolsbuilder:shape_card_quarry"
+  },
+  "result": {
+    "id": "rftoolsbuilder:shape_card_quarry_fortune",
+    "count": 1
+  }
 }
